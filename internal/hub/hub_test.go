@@ -534,3 +534,48 @@ func TestSameNameResidentDoesNotInheritHistory(t *testing.T) {
 	}
 
 }
+
+func TestWakeSecretsStayOutOfTheLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "heimdall.db")
+	h := open(t, path)
+	r, _, err := h.AddResident(hub.ResidentInput{Name: "Duet", Wake: &hub.Wake{Type: "claude_routine", RoutineID: "trig_1", Token: "secret-a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.UpdateResident(r.ID, hub.ResidentPatch{Wake: &hub.Wake{Type: "webhook", URL: "https://x.example/w", Bearer: "secret-b"}}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var leaked int
+	if err := st.DB().QueryRow("SELECT COUNT(*) FROM events WHERE data LIKE '%secret-%'").Scan(&leaked); err != nil || leaked != 0 {
+		t.Fatalf("%d events hold wake secrets: %v", leaked, err)
+	}
+	again, err := hub.New(context.Background(), st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := again.Resident(r.ID)
+	if err != nil || got.Wake.Bearer != "secret-b" || got.Wake.Token != "" {
+		t.Fatalf("replayed wake = %+v, %v", got.Wake, err)
+	}
+	var kept int
+	if _, err := again.UpdateResident(r.ID, hub.ResidentPatch{Wake: &hub.Wake{Type: "none"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB().QueryRow("SELECT COUNT(*) FROM wake_secrets").Scan(&kept); err != nil || kept != 0 {
+		t.Fatalf("wake without secrets kept %d rows: %v", kept, err)
+	}
+	if _, err := again.UpdateResident(r.ID, hub.ResidentPatch{Wake: &hub.Wake{Type: "claude_routine", RoutineID: "trig_2", Token: "secret-c"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := again.RemoveResident(r.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB().QueryRow("SELECT COUNT(*) FROM wake_secrets").Scan(&kept); err != nil || kept != 0 {
+		t.Fatalf("removed resident left %d wake secrets: %v", kept, err)
+	}
+}

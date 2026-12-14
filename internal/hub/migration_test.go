@@ -37,6 +37,10 @@ func TestMigrationsPreserveBaselineState(t *testing.T) {
 		data       Data
 	}{
 		{"resident.added", Owner, Data{ID: "a", Name: "Alice", TokenHash: hash("hr_fixture"), Wake: &Wake{Type: "none"}}},
+		{"resident.added", Owner, Data{ID: "b", Name: "Bob", TokenHash: hash("hr_bob"), Wake: &Wake{Type: "webhook", URL: "https://b.example/wake", Bearer: "secret-bearer-old"}}},
+		{"resident.updated", Owner, Data{ID: "b", Wake: &Wake{Type: "claude_routine", RoutineID: "trig_b", Token: "secret-routine-token"}}},
+		{"resident.added", Owner, Data{ID: "c", Name: "Cy", TokenHash: hash("hr_cy"), Wake: &Wake{Type: "webhook", URL: "https://c.example/wake", Bearer: "secret-bearer-gone"}}},
+		{"resident.removed", Owner, Data{ID: "c"}},
 		{"task.created", Owner, Data{ID: "T-4", To: "a", Title: "Inspect backup", Body: "Keep history"}},
 		{"task.status", "a", Data{ID: "T-4", Status: "waiting"}},
 		{"question.asked", "a", Data{ID: "Q-2", Text: "Restore?", TaskID: "T-4", Idem: "question"}},
@@ -60,7 +64,13 @@ func TestMigrationsPreserveBaselineState(t *testing.T) {
 		if _, err := db.Exec("INSERT INTO events (seq, at_ms, type, actor, data) VALUES (?, ?, ?, ?, ?)", seq, at.UnixMilli(), f.typ, f.actor, string(raw)); err != nil {
 			t.Fatal(err)
 		}
-		want.apply(Ev{Seq: seq, At: at, Type: f.typ, Actor: f.actor, D: f.data})
+		// Old logs held wake secrets; the folded state must match what the live code would build.
+		d := f.data
+		if d.Wake != nil {
+			public, ws := d.Wake.split()
+			d.Wake, d.wakeSecret = &public, ws
+		}
+		want.apply(Ev{Seq: seq, At: at, Type: f.typ, Actor: f.actor, D: d})
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -84,6 +94,13 @@ func TestMigrationsPreserveBaselineState(t *testing.T) {
 	var version int
 	if err := st.DB().QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil || version != len(files) {
 		t.Fatalf("migration version = %d, files = %d: %v", version, len(files), err)
+	}
+	var leaked, kept int
+	if err := st.DB().QueryRow("SELECT COUNT(*) FROM events WHERE data LIKE '%secret-%'").Scan(&leaked); err != nil || leaked != 0 {
+		t.Fatalf("%d events still hold wake secrets: %v", leaked, err)
+	}
+	if err := st.DB().QueryRow("SELECT COUNT(*) FROM wake_secrets").Scan(&kept); err != nil || kept != 1 {
+		t.Fatalf("wake_secrets rows = %d, want only Bob's: %v", kept, err)
 	}
 	if _, ok := h.Authenticate("hr_fixture"); !ok {
 		t.Fatal("migration lost resident authentication")

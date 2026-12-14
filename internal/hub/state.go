@@ -31,6 +31,17 @@ type Wake struct {
 	Argv      []string `json:"argv,omitempty"`
 }
 
+// split returns the wake config without credentials and the credentials on their own.
+func (w Wake) split() (Wake, *store.WakeSecret) {
+	ws := &store.WakeSecret{Bearer: w.Bearer, Secret: w.Secret, Token: w.Token}
+	w.Bearer, w.Secret, w.Token = "", "", ""
+	return w, ws
+}
+
+func (w *Wake) fill(ws store.WakeSecret) {
+	w.Bearer, w.Secret, w.Token = ws.Bearer, ws.Secret, ws.Token
+}
+
 type WakeResult struct {
 	At     time.Time `json:"at"`
 	OK     bool      `json:"ok"`
@@ -138,6 +149,8 @@ type Data struct {
 	Adapter   string     `json:"adapter,omitempty"`
 	OK        bool       `json:"ok,omitempty"`
 	Idem      string     `json:"idem,omitempty"`
+	// wakeSecret rides with a resident event to the side table; json never sees it.
+	wakeSecret *store.WakeSecret
 }
 
 // Ev is a decoded event.
@@ -211,6 +224,9 @@ func (s *State) apply(e Ev) string {
 	switch e.Type {
 	case "resident.added":
 		s.Residents[d.ID] = &Resident{generation: e.Seq, ID: d.ID, Name: d.Name, Kind: d.Kind, Wake: *d.Wake, TokenHash: d.TokenHash, Active: true, JoinedAt: e.At}
+		if d.wakeSecret != nil {
+			s.Residents[d.ID].Wake.fill(*d.wakeSecret)
+		}
 	case "resident.updated":
 		if r := s.Residents[d.ID]; r != nil {
 			if d.Name != "" {
@@ -218,6 +234,9 @@ func (s *State) apply(e Ev) string {
 			}
 			if d.Wake != nil {
 				r.Wake = *d.Wake
+				if d.wakeSecret != nil {
+					r.Wake.fill(*d.wakeSecret)
+				}
 			}
 			if d.TokenHash != "" {
 				r.TokenHash = d.TokenHash
@@ -226,6 +245,7 @@ func (s *State) apply(e Ev) string {
 	case "resident.removed":
 		if r := s.Residents[d.ID]; r != nil {
 			r.Active = false
+			r.Wake.fill(store.WakeSecret{})
 		}
 	case "task.created":
 		s.bump(d.ID)
@@ -280,6 +300,7 @@ func (s *State) apply(e Ev) string {
 			r.LastWake = &WakeResult{At: e.At, OK: d.OK, Detail: d.Detail}
 		}
 	}
+	e.D.wakeSecret = nil
 	s.events = append(s.events, e)
 	to := s.recipient(e)
 	if to != "" {

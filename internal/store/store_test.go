@@ -40,7 +40,7 @@ func TestUpgradeBaselinePreservesOAuthData(t *testing.T) {
 	if err := st.DB().QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 2 {
+	if version != len(migrations) {
 		t.Fatal("schema did not advance", version)
 	}
 	var grant string

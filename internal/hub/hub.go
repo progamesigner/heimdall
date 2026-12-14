@@ -67,6 +67,15 @@ func New(ctx context.Context, st *store.Store, log *slog.Logger) (*Hub, error) {
 		}
 		h.applyLocked(e)
 	}
+	secrets, err := st.WakeSecrets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for id, ws := range secrets {
+		if r := h.state.Residents[id]; r != nil {
+			r.Wake.fill(ws)
+		}
+	}
 	return h, nil
 }
 
@@ -115,7 +124,7 @@ func (h *Hub) dropTokens(id string) {
 
 // emitLocked appends and applies; the caller holds the lock and must call the returned func after unlocking.
 func (h *Hub) emitLocked(typ, actor string, d Data) (func(), error) {
-	raw, err := h.store.Append(context.Background(), typ, actor, d)
+	raw, err := h.store.AppendWake(context.Background(), typ, actor, d, d.ID, d.wakeSecret)
 	if err != nil {
 		return nil, err
 	}
@@ -479,7 +488,8 @@ func (h *Hub) AddResident(in ResidentInput) (Resident, string, error) {
 		if kind == "" {
 			kind = "generic"
 		}
-		if err := emit("resident.added", Owner, Data{ID: id, Name: name, Kind: kind, Wake: &wake, TokenHash: hash(token)}); err != nil {
+		public, ws := wake.split()
+		if err := emit("resident.added", Owner, Data{ID: id, Name: name, Kind: kind, Wake: &public, TokenHash: hash(token), wakeSecret: ws}); err != nil {
 			return err
 		}
 		out = *h.state.Residents[id]
@@ -512,7 +522,8 @@ func (h *Hub) UpdateResident(id string, p ResidentPatch) (Resident, error) {
 			if err != nil {
 				return err
 			}
-			d.Wake = &w
+			public, ws := w.split()
+			d.Wake, d.wakeSecret = &public, ws
 		}
 		if err := emit("resident.updated", Owner, d); err != nil {
 			return err

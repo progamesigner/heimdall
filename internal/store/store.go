@@ -19,7 +19,7 @@ import (
 var migrationFiles embed.FS
 
 // Migrations only go forward; to undo one, add another.
-var migrations = []string{"0001_baseline.sql", "0002_spent_codes.sql"}
+var migrations = []string{"0001_baseline.sql", "0002_spent_codes.sql", "0003_wake_secrets.sql"}
 
 // Event is one row of the log.
 type Event struct {
@@ -111,20 +111,66 @@ func stripComments(stmt string) string {
 	return strings.Join(keep, "\n")
 }
 
+// WakeSecret holds the credentials a wake config needs; they live in a side table, not the log.
+type WakeSecret struct {
+	Bearer, Secret, Token string
+}
+
 // Append writes one event and returns it with its sequence number.
 func (s *Store) Append(ctx context.Context, typ, actor string, data any) (Event, error) {
+	return s.AppendWake(ctx, typ, actor, data, "", nil)
+}
+
+// AppendWake writes one event and, when ws is set, the resident's wake secret in the same transaction.
+func (s *Store) AppendWake(ctx context.Context, typ, actor string, data any, resident string, ws *WakeSecret) (Event, error) {
 	raw, err := json.Marshal(data)
 	if err != nil {
 		return Event{}, err
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Event{}, err
+	}
+	defer tx.Rollback()
 	at := time.Now().UTC().Truncate(time.Millisecond)
 	var seq int64
-	err = s.db.QueryRowContext(ctx, `INSERT INTO events (at_ms, type, actor, data) VALUES (?, ?, ?, ?) RETURNING seq`,
+	err = tx.QueryRowContext(ctx, `INSERT INTO events (at_ms, type, actor, data) VALUES (?, ?, ?, ?) RETURNING seq`,
 		at.UnixMilli(), typ, actor, string(raw)).Scan(&seq)
 	if err != nil {
 		return Event{}, err
 	}
+	if ws != nil {
+		q, args := `DELETE FROM wake_secrets WHERE resident = ?`, []any{resident}
+		if *ws != (WakeSecret{}) {
+			q, args = `INSERT OR REPLACE INTO wake_secrets (resident, bearer, secret, token) VALUES (?, ?, ?, ?)`, []any{resident, ws.Bearer, ws.Secret, ws.Token}
+		}
+		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+			return Event{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return Event{}, err
+	}
 	return Event{Seq: seq, At: at, Type: typ, Actor: actor, Data: raw}, nil
+}
+
+// WakeSecrets returns every stored wake secret by resident.
+func (s *Store) WakeSecrets(ctx context.Context) (map[string]WakeSecret, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT resident, bearer, secret, token FROM wake_secrets`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]WakeSecret{}
+	for rows.Next() {
+		var id string
+		var ws WakeSecret
+		if err := rows.Scan(&id, &ws.Bearer, &ws.Secret, &ws.Token); err != nil {
+			return nil, err
+		}
+		out[id] = ws
+	}
+	return out, rows.Err()
 }
 
 // Since returns every event after seq, oldest first.
@@ -159,7 +205,7 @@ func (s *Store) RevokeResident(ctx context.Context, id string) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE oauth_grants SET revoked_ms = ? WHERE resident = ? AND revoked_ms IS NULL`, time.Now().UnixMilli(), id); err != nil {
 		return err
 	}
-	for _, table := range []string{"event_subs", "verified_callbacks"} {
+	for _, table := range []string{"event_subs", "verified_callbacks", "wake_secrets"} {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE resident = ?`, id); err != nil {
 			return err
 		}
