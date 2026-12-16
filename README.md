@@ -65,3 +65,9 @@ Keep `0001_baseline.sql` as the compatibility fixture. `TestMigrationsPreserveBa
 ```sh
 go test -race ./...
 ```
+
+## License
+
+The source code and documentation for Heimdall are licensed under the [Apache License 2.0](LICENSE). Third-party materials retain their own licenses.
+
+Copyright (c) progamesigner
