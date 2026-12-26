@@ -894,6 +894,7 @@ func (h *Hub) AskOwner(actor string, in AskInput, authenticated ...Resident) (Qu
 }
 
 type ApprovalInput struct {
+	Binding        string `json:"-"`
 	Action         string `json:"action"`
 	Detail         string `json:"detail"`
 	TaskID         string `json:"taskId"`
@@ -930,13 +931,27 @@ func (h *Hub) RequestApproval(actor string, in ApprovalInput, authenticated ...R
 		}
 		id := h.state.nextID("A")
 		exp := time.Now().UTC().Add(time.Duration(ttl) * time.Minute).Truncate(time.Millisecond)
-		if err := emit("approval.requested", actor, Data{ID: id, Action: action, Detail: detail, TaskID: in.TaskID, ExpiresAt: &exp, Idem: in.IdempotencyKey}); err != nil {
+		if err := emit("approval.requested", actor, Data{Binding: in.Binding, ID: id, Action: action, Detail: detail, TaskID: in.TaskID, ExpiresAt: &exp, Idem: in.IdempotencyKey}); err != nil {
 			return err
 		}
 		out = *h.state.Approvals[id]
 		return nil
 	})
 	return out, replayed, err
+}
+
+// ConsumeApproval records use before delivery to prevent repeats after a lost response.
+func (h *Hub) ConsumeApproval(me Resident, id, binding string) error {
+	return h.do(func(emit func(string, string, Data) error) error {
+		if err := h.liveResidentLocked(me); err != nil {
+			return err
+		}
+		a := h.state.Approvals[id]
+		if binding == "" || a == nil || a.From != me.ID || a.binding != binding || a.Decision != "approve" || !a.ExpiresAt.After(time.Now()) {
+			return fail("forbidden", "no unused approval for this operation")
+		}
+		return emit("approval.consumed", me.ID, Data{ID: id})
+	})
 }
 
 type NoticeInput struct {
