@@ -15,7 +15,7 @@ import (
 	"github.com/progamesigner/heimdall/internal/server"
 )
 
-func TestCLIHelper(t *testing.T) {
+func TestOwnerTokenEnvironment(t *testing.T) {
 	switch os.Getenv("HEIMDALL_TEST_CLI") {
 	case "serve":
 		if err := run([]string{"serve", "-public", "127.0.0.1:0", "-owner", "127.0.0.1:0"}); err != nil {
@@ -28,9 +28,6 @@ func TestCLIHelper(t *testing.T) {
 		}
 		os.Exit(0)
 	}
-}
-
-func TestOwnerTokenEnvironment(t *testing.T) {
 	for _, override := range []string{"", "ho_test_override"} {
 		t.Run("override="+override, func(t *testing.T) {
 			dir := t.TempDir()
@@ -45,7 +42,7 @@ func TestOwnerTokenEnvironment(t *testing.T) {
 				want = override
 			}
 			helper := func(command string) *exec.Cmd {
-				cmd := exec.Command(os.Args[0], "-test.run=^TestCLIHelper$")
+				cmd := exec.Command(os.Args[0], "-test.run=^TestOwnerTokenEnvironment$")
 				cmd.Env = append(os.Environ(), "HEIMDALL_TEST_CLI="+command)
 				return cmd
 			}
