@@ -269,25 +269,29 @@ func TestWakeReplacementDuringDelivery(t *testing.T) {
 	}
 }
 
+type snapshotTransport struct {
+	Text    string
+	Unacked int
+}
+
+func (p *snapshotTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	defer req.Body.Close()
+	if err := json.NewDecoder(req.Body).Decode(p); err != nil {
+		return nil, err
+	}
+	return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+}
+
 func TestWebhookUsesSnapshotCount(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		var payload struct {
-			Text    string `json:"text"`
-			Unacked int    `json:"unacked"`
-		}
-		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
-			t.Error(err)
-		}
-		if payload.Text != "snapshot text" || payload.Unacked != 3 {
-			t.Errorf("wrong snapshot: %+v", payload)
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer srv.Close()
-	w := newWaker(t, Options{AllowInsecure: true})
-	ok, detail, retry := w.deliver(hub.Resident{ID: "app", Wake: hub.Wake{Type: "webhook", URL: srv.URL}}, "snapshot text", 3)
+	var payload snapshotTransport
+	w := Waker{opts: Options{AllowInsecure: true}, webhook: &http.Client{Transport: &payload}}
+	r := hub.Resident{ID: "app", Wake: hub.Wake{Type: "webhook", URL: "https://example.test/fire"}}
+	ok, detail, retry := w.deliver(r, "snapshot text", 3)
 	if !ok || retry {
 		t.Fatalf("got %v, %q, %v", ok, detail, retry)
+	}
+	if payload.Text != "snapshot text" || payload.Unacked != 3 {
+		t.Fatalf("wrong snapshot: %+v", payload)
 	}
 }
 
