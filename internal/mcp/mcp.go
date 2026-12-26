@@ -3,6 +3,7 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -93,17 +94,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(v)
 		}
 	}
-	if t := strings.TrimSpace(string(body)); strings.HasPrefix(t, "[") {
+	if t := bytes.TrimSpace(body); len(t) > 0 && t[0] == '[' {
 		reply(http.StatusBadRequest, jsonrpc.Response{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: jsonrpc.Errorf(jsonrpc.InvalidRequest, "batches are not supported", nil)})
-		return
-	}
-	if !json.Valid(body) {
-		reply(http.StatusBadRequest, jsonrpc.Response{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: jsonrpc.Errorf(jsonrpc.ParseError, "parse error", nil)})
 		return
 	}
 	var req jsonrpc.Request
 	if err := json.Unmarshal(body, &req); err != nil || !req.ValidEnvelope() {
-		reply(http.StatusBadRequest, jsonrpc.Response{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: jsonrpc.Errorf(jsonrpc.InvalidRequest, "invalid request", nil)})
+		problem := jsonrpc.Errorf(jsonrpc.InvalidRequest, "invalid request", nil)
+		var syntax *json.SyntaxError
+		if errors.As(err, &syntax) {
+			problem = jsonrpc.Errorf(jsonrpc.ParseError, "parse error", nil)
+		}
+		reply(http.StatusBadRequest, jsonrpc.Response{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: problem})
 		return
 	}
 	h.logRequest(r, me, req)
@@ -205,15 +207,7 @@ func (h *Handler) call(r *http.Request, me hub.Resident, req jsonrpc.Request) (a
 	}
 	switch req.Method {
 	case "initialize":
-		var p struct {
-			ProtocolVersion string `json:"protocolVersion"`
-		}
-		_ = json.Unmarshal(params, &p)
-		v := ProtocolVersions[0]
-		if slices.Contains(ProtocolVersions, p.ProtocolVersion) {
-			v = p.ProtocolVersion
-		}
-		return map[string]any{"protocolVersion": v, "capabilities": capabilities(), "serverInfo": serverInfo(), "instructions": instructions}, nil
+		return map[string]any{"protocolVersion": protocolVersion(params), "capabilities": capabilities(), "serverInfo": serverInfo(), "instructions": instructions}, nil
 	case "server/discover":
 		return map[string]any{"resultType": "complete", "supportedVersions": ProtocolVersions, "capabilities": capabilities(), "serverInfo": serverInfo(), "instructions": instructions}, nil
 	case "ping":
@@ -243,8 +237,7 @@ func (h *Handler) call(r *http.Request, me hub.Resident, req jsonrpc.Request) (a
 			h.Log.Error("tool", "name", p.Name, "err", err)
 			return nil, jsonrpc.Errorf(jsonrpc.Internal, "internal error", nil)
 		}
-		text, _ := json.Marshal(out)
-		return map[string]any{"content": []map[string]string{{"type": "text", "text": string(text)}}, "structuredContent": out, "isError": false}, nil
+		return toolResult(out), nil
 	case "events/list":
 		return complete(h.Events.List(), nil)
 	case "events/poll", "events/subscribe", "events/unsubscribe":
@@ -264,13 +257,18 @@ func (h *Handler) call(r *http.Request, me hub.Resident, req jsonrpc.Request) (a
 	return nil, jsonrpc.Errorf(jsonrpc.MethodNotFound, "method not found: "+req.Method, nil)
 }
 
-// withReplayed adds the replayed flag to an entity's JSON form.
-func withReplayed(v any, replayed bool) map[string]any {
-	raw, _ := json.Marshal(v)
-	var m map[string]any
-	_ = json.Unmarshal(raw, &m)
-	m["replayed"] = replayed
-	return m
+func protocolVersion(params json.RawMessage) string {
+	var p struct{ ProtocolVersion string }
+	_ = json.Unmarshal(params, &p)
+	if slices.Contains(ProtocolVersions, p.ProtocolVersion) {
+		return p.ProtocolVersion
+	}
+	return ProtocolVersions[0]
+}
+
+func toolResult(out any) map[string]any {
+	text, _ := json.Marshal(out)
+	return map[string]any{"content": []map[string]string{{"type": "text", "text": string(text)}}, "structuredContent": out, "isError": false}
 }
 
 func decode[T any](args json.RawMessage) (T, error) {
@@ -287,26 +285,20 @@ func (h *Handler) tool(r *http.Request, me hub.Resident, name string, args json.
 	switch name {
 	case "inbox":
 		a, err := decode[struct {
-			Cursor *int64 `json:"cursor"`
-			Limit  int    `json:"limit"`
+			Cursor int64 `json:"cursor"`
+			Limit  int   `json:"limit"`
 		}](args)
 		if err != nil {
 			return nil, err
 		}
-		var after int64
-		if a.Cursor != nil {
-			after = *a.Cursor
+		if a.Limit <= 0 {
+			a.Limit = 50
 		}
-		limit := a.Limit
-		if limit <= 0 {
-			limit = 50
-		}
-		limit = min(limit, 100)
-		items, unacked, err := h.Hub.InboxFor(me, after, limit)
+		items, unacked, err := h.Hub.InboxFor(me, a.Cursor, min(a.Limit, 100))
 		if err != nil {
 			return nil, err
 		}
-		cursor := after
+		cursor := a.Cursor
 		if len(items) > 0 {
 			cursor = items[len(items)-1].Seq
 		}
@@ -338,7 +330,10 @@ func (h *Handler) tool(r *http.Request, me hub.Resident, name string, args json.
 		if err == nil && b.Enabled(me.ID) && q.Answer == nil {
 			err = b.Ask(ctx, q.ID, me.ID, q.Text, q.Options, 0)
 		}
-		return withReplayed(q, replayed), err
+		return struct {
+			hub.Question
+			Replayed bool `json:"replayed"`
+		}{q, replayed}, err
 	case "request_approval":
 		a, err := decode[hub.ApprovalInput](args)
 		if err != nil {
@@ -348,21 +343,30 @@ func (h *Handler) tool(r *http.Request, me hub.Resident, name string, args json.
 		if err == nil && b.Enabled(me.ID) && ap.Decision == "" && time.Now().Before(ap.ExpiresAt) {
 			err = b.Ask(ctx, ap.ID, me.ID, ap.Action+"\n"+ap.Detail, []string{"approve", "deny"}, int(ap.ExpiresAt.Sub(ap.RequestedAt).Seconds()))
 		}
-		return withReplayed(ap, replayed), err
+		return struct {
+			hub.Approval
+			Replayed bool `json:"replayed"`
+		}{ap, replayed}, err
 	case "post_notice":
 		a, err := decode[hub.NoticeInput](args)
 		if err != nil {
 			return nil, err
 		}
 		n, replayed, err := h.Hub.PostNotice(me.ID, a, me)
-		return withReplayed(n, replayed), err
+		return struct {
+			hub.Notice
+			Replayed bool `json:"replayed"`
+		}{n, replayed}, err
 	case "message_owner":
 		a, err := decode[hub.MessageInput](args)
 		if err != nil {
 			return nil, err
 		}
 		m, replayed, err := h.Hub.MessageOwner(me.ID, a, me)
-		return withReplayed(m, replayed), err
+		return struct {
+			hub.Message
+			Replayed bool `json:"replayed"`
+		}{m, replayed}, err
 	case "task_get":
 		a, err := decode[struct {
 			TaskID string `json:"taskId"`

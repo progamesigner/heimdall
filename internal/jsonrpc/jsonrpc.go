@@ -44,17 +44,9 @@ func (r Request) ValidEnvelope() bool {
 	if len(r.ID) == 0 {
 		return true
 	}
-	var id any
-	dec := json.NewDecoder(bytes.NewReader(r.ID))
-	dec.UseNumber()
-	if err := dec.Decode(&id); err != nil {
-		return false
-	}
-	switch id.(type) {
-	case nil, string, json.Number:
-		return true
-	}
-	return false
+	id := bytes.Trim(r.ID, " \r\n\t")
+	// JSON-RPC permits strings, numbers and null, including numbers outside float64.
+	return json.Valid(id) && bytes.ContainsAny(id[:1], "\"-0123456789n")
 }
 
 type Response struct {

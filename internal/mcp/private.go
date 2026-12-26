@@ -49,12 +49,7 @@ func Private(h *hub.Hub, token string, residents []string) http.Handler {
 			resp.ID = req.ID
 			switch req.Method {
 			case "initialize":
-				var p struct{ ProtocolVersion string }
-				_ = json.Unmarshal(req.Params, &p)
-				if !slices.Contains(ProtocolVersions, p.ProtocolVersion) {
-					p.ProtocolVersion = ProtocolVersions[0]
-				}
-				resp.Result = map[string]any{"protocolVersion": p.ProtocolVersion, "serverInfo": serverInfo(), "capabilities": map[string]any{"tools": map[string]any{}}}
+				resp.Result = map[string]any{"protocolVersion": protocolVersion(req.Params), "serverInfo": serverInfo(), "capabilities": map[string]any{"tools": map[string]any{}}}
 			case "ping":
 				resp.Result = struct{}{}
 			case "tools/list":
@@ -101,6 +96,5 @@ func privateCall(h *hub.Hub, residents []string, params json.RawMessage) (any, *
 	default:
 		return nil, jsonrpc.Errorf(jsonrpc.InvalidParams, "unknown tool", nil)
 	}
-	text, _ := json.Marshal(out)
-	return map[string]any{"content": []map[string]string{{"type": "text", "text": string(text)}}, "structuredContent": out, "isError": false}, nil
+	return toolResult(out), nil
 }
