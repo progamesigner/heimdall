@@ -742,13 +742,11 @@ func (h *Hub) Ack(actor string, seqs []int64, authenticated ...Resident) (int, e
 		if err := h.checkAuthenticatedLocked(actor, authenticated); err != nil {
 			return err
 		}
-		mine := map[int64]bool{}
-		for _, i := range h.state.inboxes[actor] {
-			mine[h.state.events[i].Seq] = true
-		}
+		seen := map[int64]bool{}
 		var valid []int64
 		for _, s := range seqs {
-			if mine[s] && !h.state.acked[actor][s] && !slices.Contains(valid, s) {
+			if h.state.pending[actor][s] && !seen[s] {
+				seen[s] = true
 				valid = append(valid, s)
 			}
 		}

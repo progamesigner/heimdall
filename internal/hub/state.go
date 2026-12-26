@@ -177,11 +177,10 @@ type State struct {
 	Approvals map[string]*Approval
 	Notices   map[string]*Notice
 	Messages  map[string]*Message
-	acked     map[string]map[int64]bool
+	pending   map[string]map[int64]bool
 	idem      map[string]string // actor + "\x00" + operation + "\x00" + key -> entity id
 	counters  map[string]int
-	events    []Ev
-	inboxes   map[string][]int // resident -> indexes into events, oldest first
+	inboxes   map[string][]Ev  // resident -> deliveries, oldest first
 	order     map[string]int64 // entity id -> seq of its last change, to order equal timestamps
 }
 
@@ -189,7 +188,7 @@ func newState() *State {
 	return &State{
 		Residents: map[string]*Resident{}, Tasks: map[string]*Task{}, Questions: map[string]*Question{},
 		Approvals: map[string]*Approval{}, Notices: map[string]*Notice{}, Messages: map[string]*Message{},
-		acked: map[string]map[int64]bool{}, idem: map[string]string{}, counters: map[string]int{}, inboxes: map[string][]int{}, order: map[string]int64{},
+		pending: map[string]map[int64]bool{}, idem: map[string]string{}, counters: map[string]int{}, inboxes: map[string][]Ev{}, order: map[string]int64{},
 	}
 }
 
@@ -287,13 +286,8 @@ func (s *State) apply(e Ev) string {
 		s.bump(d.ID)
 		s.Messages[d.ID] = &Message{ID: d.ID, From: e.Actor, To: d.To, Text: d.Text, TaskID: d.TaskID, At: e.At}
 	case "inbox.acked":
-		set := s.acked[e.Actor]
-		if set == nil {
-			set = map[int64]bool{}
-			s.acked[e.Actor] = set
-		}
 		for _, seq := range d.Seqs {
-			set[seq] = true
+			delete(s.pending[e.Actor], seq)
 		}
 	case "wake.attempted":
 		if r := s.Residents[d.Resident]; r != nil {
@@ -301,10 +295,13 @@ func (s *State) apply(e Ev) string {
 		}
 	}
 	e.D.wakeSecret = nil
-	s.events = append(s.events, e)
 	to := s.recipient(e)
 	if to != "" {
-		s.inboxes[to] = append(s.inboxes[to], len(s.events)-1)
+		s.inboxes[to] = append(s.inboxes[to], e)
+		if s.pending[to] == nil {
+			s.pending[to] = map[int64]bool{}
+		}
+		s.pending[to][e.Seq] = true
 	}
 	return to
 }
@@ -400,30 +397,23 @@ func (s *State) item(e Ev, resident string) Item {
 }
 
 func (s *State) inbox(resident string, after int64, limit int) []Item {
-	var out []Item
-	for _, i := range s.inboxes[resident] {
-		e := s.events[i]
-		if e.Seq <= after {
-			continue
-		}
-		if len(out) >= limit {
-			break
-		}
-		it := s.item(e, resident)
-		it.Acked = s.acked[resident][e.Seq]
-		out = append(out, it)
+	events := s.inboxes[resident]
+	start := sort.Search(len(events), func(i int) bool { return events[i].Seq > after })
+	n := min(limit, len(events)-start)
+	if n <= 0 {
+		return nil
+	}
+	out := make([]Item, n)
+	for i := range out {
+		e := events[start+i]
+		out[i] = s.item(e, resident)
+		out[i].Acked = !s.pending[resident][e.Seq]
 	}
 	return out
 }
 
 func (s *State) unacked(resident string) int {
-	n := 0
-	for _, i := range s.inboxes[resident] {
-		if !s.acked[resident][s.events[i].Seq] {
-			n++
-		}
-	}
-	return n
+	return len(s.pending[resident])
 }
 
 // Need is something waiting on the owner.
