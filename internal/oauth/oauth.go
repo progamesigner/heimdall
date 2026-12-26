@@ -5,6 +5,7 @@
 package oauth
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -47,6 +48,7 @@ type Config struct {
 	// Issuer is the public base URL, e.g. https://heimdall.example.com. Empty: taken from each request.
 	Issuer     string
 	OwnerToken string
+	ToolNames  func(residentID string) []string
 	// AllowInsecure lets Client ID Metadata Documents come from http and private addresses. Tests only.
 	AllowInsecure bool
 }
@@ -224,6 +226,22 @@ func (s *Server) Authenticate(r *http.Request, token string) (hub.Resident, bool
 			hash(token), res.ID, resource, s.now().UnixMilli()).Scan(&valid)
 	})
 	return res, err == nil
+}
+
+// AllowedTools returns the grant snapshot after Authenticate has checked the resource.
+// A nil list means legacy tools only. An empty list means no optional tools.
+func (s *Server) AllowedTools(ctx context.Context, token string) ([]string, error) {
+	var raw sql.NullString
+	err := s.db.QueryRowContext(ctx, `SELECT g.tools FROM oauth_tokens t JOIN oauth_grants g ON g.id=t.grant_id
+		WHERE t.hash=? AND t.kind='access' AND t.expires_ms>? AND g.revoked_ms IS NULL`, hash(token), s.now().UnixMilli()).Scan(&raw)
+	if err != nil || !raw.Valid {
+		return nil, err
+	}
+	var names []string
+	if json.Unmarshal([]byte(raw.String), &names) != nil || names == nil {
+		return nil, errors.New("invalid OAuth tool list")
+	}
+	return names, nil
 }
 
 // ---- client registration ----
@@ -509,7 +527,7 @@ func (s *Server) approveForm(w http.ResponseWriter, r *http.Request) {
 		s.continueAuth(w, r)
 		return
 	}
-	s.consentPage(w, http.StatusOK, &snapshot, "")
+	s.consentPage(w, r, http.StatusOK, &snapshot, "")
 }
 
 // Pending lists authorizations waiting for the owner.
@@ -529,6 +547,10 @@ func (s *Server) Pending() []Request {
 
 // Approve lets the request's client act as a resident: an existing one (resident) or a new one (name).
 func (s *Server) Approve(id, resident, name string) error {
+	return s.approve(id, resident, name, nil)
+}
+
+func (s *Server) approve(id, resident, name string, selected []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	req := s.reqs[id]
@@ -548,11 +570,24 @@ func (s *Server) Approve(id, resident, name string) error {
 	if err != nil {
 		return err
 	}
+	var tools any
+	if selected != nil {
+		names := []string{}
+		if s.cfg.ToolNames != nil {
+			for _, tool := range s.cfg.ToolNames(res.ID) {
+				if slices.Contains(selected, tool) && !slices.Contains(names, tool) {
+					names = append(names, tool)
+				}
+			}
+		}
+		raw, _ := json.Marshal(names)
+		tools = string(raw)
+	}
 	grant := random("gr_", 12)
 	created := s.now().UnixMilli()
 	if err := s.hub.WithLiveResident(res, func() error {
-		_, err := s.db.Exec(`INSERT INTO oauth_grants (id, client_id, client_name, redirect_host, resident, resource, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			grant, req.ClientID, req.ClientName, req.RedirectHost, res.ID, req.resource, created)
+		_, err := s.db.Exec(`INSERT INTO oauth_grants (id, client_id, client_name, redirect_host, resident, resource, created_ms, tools) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			grant, req.ClientID, req.ClientName, req.RedirectHost, res.ID, req.resource, created, tools)
 		return err
 	}); err != nil {
 		if resident == "" {
@@ -615,7 +650,7 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 	if req == nil || subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(snapshot.csrf)) != 1 {
-		s.page(w, http.StatusBadRequest, pageData{Title: "Cannot connect", Error: "this request expired; start again from the app"})
+		s.page(w, http.StatusBadRequest, pageData{Title: "Cannot connect", Error: "This request has expired. Start a new connection from your app."})
 		return
 	}
 	if snapshot.Status != "pending" {
@@ -637,15 +672,19 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 			s.redirectFor(w, r, id)
 			return
 		}
-		s.consentPage(w, http.StatusUnauthorized, &snapshot, "That is not the owner token.")
+		s.consentPage(w, r, http.StatusUnauthorized, &snapshot, "Incorrect owner token. Check the token on the machine running Heimdall and try again.")
 		return
 	}
 	resident, name := r.PostForm.Get("resident"), ""
 	if resident == "" || resident == "_new" {
 		resident, name = "", strings.TrimSpace(r.PostForm.Get("name"))
 	}
-	if err := s.Approve(id, resident, name); err != nil {
-		s.consentPage(w, http.StatusBadRequest, &snapshot, err.Error())
+	selected := r.PostForm["tools."+resident]
+	if selected == nil {
+		selected = []string{}
+	}
+	if err := s.approve(id, resident, name, selected); err != nil {
+		s.consentPage(w, r, http.StatusBadRequest, &snapshot, err.Error())
 		return
 	}
 	s.redirectFor(w, r, id)
@@ -660,7 +699,7 @@ func (s *Server) redirectFor(w http.ResponseWriter, r *http.Request, id string) 
 	}
 	s.mu.Unlock()
 	if target == "" {
-		s.page(w, http.StatusBadRequest, pageData{Title: "Cannot connect", Error: "this request expired; start again from the app"})
+		s.page(w, http.StatusBadRequest, pageData{Title: "Cannot connect", Error: "This request has expired. Start a new connection from your app."})
 		return
 	}
 	http.Redirect(w, r, target, http.StatusFound)
@@ -681,10 +720,9 @@ func (s *Server) continueAuth(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	switch {
 	case req == nil || s.now().After(snapshot.Expires):
-		s.page(w, http.StatusBadRequest, pageData{Title: "Cannot connect", Error: "this request expired; start again from the app"})
+		s.page(w, http.StatusBadRequest, pageData{Title: "Cannot connect", Error: "This request has expired. Start a new connection from your app."})
 	case snapshot.Status == "pending":
-		s.page(w, http.StatusOK, pageData{Title: "Waiting for the owner", Refresh: true, Request: &snapshot,
-			Info: "Approve this connection in Herdr or with heimdall connect approve. This page continues by itself.", Waiting: true})
+		s.page(w, http.StatusOK, pageData{Title: "Review connection", Request: &snapshot, CSRF: snapshot.csrf, Waiting: true})
 	default:
 		s.redirectFor(w, r, id)
 	}
@@ -818,6 +856,7 @@ func (s *Server) refresh(r *http.Request, c client, f url.Values) (string, *toke
 // ---- grants ----
 
 type Grant struct {
+	Tools        []string   `json:"tools"`
 	ID           string     `json:"id"`
 	ClientID     string     `json:"clientId"`
 	ClientName   string     `json:"clientName"`
@@ -828,7 +867,7 @@ type Grant struct {
 }
 
 func (s *Server) Grants() ([]Grant, error) {
-	rows, err := s.db.Query(`SELECT id, client_id, client_name, redirect_host, resident, created_ms, revoked_ms FROM oauth_grants ORDER BY created_ms DESC`)
+	rows, err := s.db.Query(`SELECT id, client_id, client_name, redirect_host, resident, created_ms, revoked_ms, tools FROM oauth_grants ORDER BY created_ms DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -838,8 +877,12 @@ func (s *Server) Grants() ([]Grant, error) {
 		var g Grant
 		var created int64
 		var revoked sql.NullInt64
-		if err := rows.Scan(&g.ID, &g.ClientID, &g.ClientName, &g.RedirectHost, &g.Resident, &created, &revoked); err != nil {
+		var tools sql.NullString
+		if err := rows.Scan(&g.ID, &g.ClientID, &g.ClientName, &g.RedirectHost, &g.Resident, &created, &revoked, &tools); err != nil {
 			return nil, err
+		}
+		if tools.Valid && (json.Unmarshal([]byte(tools.String), &g.Tools) != nil || g.Tools == nil) {
+			return nil, errors.New("invalid OAuth tool list")
 		}
 		g.Created = time.UnixMilli(created).UTC()
 		if revoked.Valid {

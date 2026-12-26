@@ -150,3 +150,118 @@ func TestApprovedRequestStillExpiresEventually(t *testing.T) {
 		t.Fatalf("continue after expiry: %d %q", w.Code, w.Header().Get("Location"))
 	}
 }
+
+func TestWaitShowsExactCommandAndAllowsDecliningWithoutToken(t *testing.T) {
+	f := newConsentFlow(t)
+	wait := f.get(f.authorize(t).Header().Get("Location"))
+	req := onlyPending(t, f.s)
+	csrf := f.s.reqs[req.ID].csrf
+	for _, want := range []string{"heimdall connect approve " + req.ID, req.Code, "app.example",
+		`name="csrf" value="` + csrf + `"`, `name="action" value="deny"`} {
+		if !strings.Contains(wait.Body.String(), want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	form := url.Values{"request": {req.ID}, "csrf": {csrf}, "action": {"deny"}}
+	r := httptest.NewRequest("POST", "/oauth/authorize", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	f.mux.ServeHTTP(w, r)
+	if w.Code != http.StatusFound || !strings.Contains(w.Header().Get("Location"), "error=access_denied") {
+		t.Fatalf("deny: %d %q", w.Code, w.Header().Get("Location"))
+	}
+}
+
+func TestRetryKeepsIdentityButClearsToken(t *testing.T) {
+	f := newConsentFlow(t)
+	f.authorize(t)
+	req := onlyPending(t, f.s)
+	form := url.Values{"request": {req.ID}, "csrf": {f.s.reqs[req.ID].csrf}, "action": {"approve"},
+		"resident": {"_new"}, "name": {"Work & notes"}, "owner_token": {"wrong-token"}}
+	r := httptest.NewRequest("POST", "/oauth/authorize", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	f.mux.ServeHTTP(w, r)
+	body := w.Body.String()
+	if w.Code != http.StatusUnauthorized || !strings.Contains(body, `value="Work &amp; notes"`) ||
+		strings.Contains(body, "wrong-token") || !strings.Contains(body, `role="alert"`) {
+		t.Fatal("retry should show an accessible error and restore only non-secret fields")
+	}
+}
+
+func TestOptionalToolsBoundToGrant(t *testing.T) {
+	f := newConsentFlow(t)
+	f.s.cfg.OwnerToken = "owner"
+	_, cli := issueTokens(t, f.s)
+	id := f.s.hub.Residents()[0].ID
+	f.s.cfg.ToolNames = func(resident string) []string {
+		if resident == id {
+			return []string{"read_project", "handoff"}
+		}
+		return nil
+	}
+	if got, err := f.s.AllowedTools(t.Context(), cli["access_token"]); err != nil || got != nil {
+		t.Fatalf("CLI should retain legacy permissions: %#v, %v", got, err)
+	}
+	if _, err := f.s.AllowedTools(t.Context(), cli["refresh_token"]); err == nil {
+		t.Fatal("accepted refresh token as access token")
+	}
+	approve := func(selected []string) string {
+		t.Helper()
+		f.authorize(t)
+		req := onlyPending(t, f.s)
+		page := f.get("/oauth/authorize/approve?request=" + req.ID).Body.String()
+		if !strings.Contains(page, `select:has(option.r0:checked)~.grant0`) || !strings.Contains(page, `name="tools.`+id+`" value="read_project"`) || strings.Contains(page, `value="read_project" checked`) {
+			t.Fatal("project access should be offered but unchecked")
+		}
+		form := url.Values{"request": {req.ID}, "csrf": {f.s.reqs[req.ID].csrf}, "owner_token": {"owner"},
+			"resident": {id}, "action": {"approve"}, "tools." + id: selected, "tools.other": {"handoff"}}
+		r := httptest.NewRequest("POST", "/oauth/authorize", strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		f.mux.ServeHTTP(w, r)
+		u, err := w.Result().Location()
+		if err != nil {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		tok := tokenRequest(f.s, url.Values{"grant_type": {"authorization_code"}, "client_id": {f.clientID},
+			"code": {u.Query().Get("code")}, "code_verifier": {f.verifier}, "redirect_uri": {"https://app.example/cb"}})
+		var res struct {
+			Access string `json:"access_token"`
+		}
+		if err := json.Unmarshal(tok.Body.Bytes(), &res); err != nil || res.Access == "" {
+			t.Fatal(tok.Code, err)
+		}
+		return res.Access
+	}
+	token := approve([]string{"read_project", "read_project", "unknown"})
+	none := approve(nil)
+	if got, err := f.s.AllowedTools(t.Context(), none); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("unchecked: %#v, %v", got, err)
+	}
+	if got, err := f.s.AllowedTools(t.Context(), token); err != nil || len(got) != 1 || got[0] != "read_project" {
+		t.Fatalf("selection: %#v, %v", got, err)
+	}
+	grants, err := f.s.Grants()
+	if err != nil || len(grants) != 3 {
+		t.Fatal("grant audit", err)
+	}
+	var legacy, empty, selected bool
+	for _, g := range grants {
+		switch {
+		case g.Tools == nil:
+			legacy = true
+		case len(g.Tools) == 0:
+			empty = true
+		case len(g.Tools) == 1 && g.Tools[0] == "read_project":
+			selected = true
+		}
+	}
+	if !legacy || !empty || !selected {
+		t.Fatal("missing grant details")
+	}
+	mustExec(t, f.s, "UPDATE oauth_grants SET revoked_ms=1")
+	if _, err := f.s.AllowedTools(t.Context(), token); err == nil {
+		t.Fatal("accepted revoked token")
+	}
+}

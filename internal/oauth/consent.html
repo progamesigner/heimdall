@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{{if .Waiting}}<meta http-equiv="refresh" content="3">{{end}}
+<title>{{.Title}} · Heimdall</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef3f1;--card:#fff;--ink:#172e30;--muted:#4d6163;--line:#cfdcda;--accent:#006557;--warn:#9b351b}
+@media(prefers-color-scheme:dark){
+  :root{--bg:#101b1d;--card:#19282b;--ink:#f2faf9;--muted:#b1c7c7;--line:#42585a;--accent:#79e4c9;--warn:#ffb59c}
+}
+*{box-sizing:border-box}
+body{margin:0;padding:clamp(1rem,6vh,5rem) 1rem;background:var(--bg);color:var(--ink);font:1rem/1.5 system-ui,sans-serif}
+main{max-width:33rem;margin:auto;padding:clamp(1rem,5vw,2rem);background:var(--card);border:1px solid var(--line);border-radius:1.25rem;box-shadow:0 1rem 3rem #122c3010;overflow-wrap:anywhere}
+header,.actions{display:flex;align-items:center;gap:.75rem;flex-wrap:wrap}
+header,a{color:var(--accent);font-weight:650}
+h1{font-size:1.55rem;letter-spacing:-.03em;margin:1.25rem 0 .5rem}
+p{margin:.6rem 0}
+small,.hint{display:block;color:var(--muted);font-size:.9rem}
+.warn{color:var(--warn);border-inline-start:3px solid;padding-left:.75rem}
+.code,code{font-family:ui-monospace,monospace;-webkit-user-select:all;user-select:all}
+.ticket{background:var(--bg);border-radius:.8rem;padding:.85rem;margin:1rem 0;text-align:center}
+.code{font-weight:bold;letter-spacing:.12em;color:var(--accent);font-size:1.5rem}
+.command{display:block;border:1px solid var(--line);padding:.75rem;border-radius:.6rem;font-size:.9rem}
+label{display:block;font-weight:600;margin-top:1rem}
+input,select,button,.primary{font:inherit;color:inherit;background:var(--card);border:1px solid var(--muted);border-radius:.6rem;padding:.65rem .9rem}
+input,select{width:100%;margin:.35rem 0}
+button,.primary{cursor:pointer;font-weight:600;text-align:center}
+.primary{background:var(--accent);color:var(--card);border-color:var(--accent);text-decoration:none;flex:auto}
+.actions{margin:1.25rem 0 .75rem}
+button:hover,.primary:hover{box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--accent)}
+:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+select:has(option:checked:not([value="_new"]))~.new{display:none}
+fieldset{margin:1rem 0 0;padding:.75rem 1rem;border:1px solid var(--line);border-radius:.6rem;min-width:0}
+legend{font-weight:650}
+fieldset label{display:flex;align-items:center;gap:.6rem;font-weight:400;margin:.5rem 0;cursor:pointer}
+input[type=checkbox]{width:1.2rem;height:1.2rem;flex:none;accent-color:var(--accent)}
+@supports selector(select:has(option:checked)){
+  fieldset{display:none}
+  {{range $i,$r:=.Residents}}{{if index $.Tools $r.ID}}
+  select:has(option.r{{$i}}:checked)~.grant{{$i}}{display:block}
+  {{end}}{{end}}
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+<svg width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+<path d="M3 25V14a11 11 0 0 1 22 0v11M8 25V14a6 6 0 0 1 12 0v11M1 25h26M14 14v11"/>
+</svg>
+Heimdall
+</header>
+<h1>{{.Title}}</h1>
+{{if .Error}}<p class="warn" role="alert">{{.Error}}</p>{{end}}
+{{with .Request}}
+<p><strong><bdi>{{.ClientName}}</bdi></strong> wants to read one resident’s inbox, update tasks and send you messages and approval requests.</p>
+<p>Check the return address before you decide. The app chose its own name.</p>
+<strong><bdi>{{.RedirectHost}}</bdi></strong>
+{{if .Localhost}}<p class="warn">This address is on your device. Only approve if you started the connection in a local app.</p>{{end}}
+<div class="ticket"><small>Request code</small><div class="code">{{.Code}}</div></div>
+<form method="post" action="/oauth/authorize">
+<input type="hidden" name="request" value="{{.ID}}">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+{{if $.Waiting}}
+<p>Match this code in Raven’s Rest in Herdr and approve there. To create a new resident from the terminal, run</p>
+<code class="command" dir="ltr">heimdall connect approve {{.ID}}</code>
+<p class="hint">Keep this tab open. After approval, you’ll return to the app automatically.</p>
+<div class="actions">
+<a class="primary" href="/oauth/authorize/approve?request={{.ID}}">Choose access with owner token</a>
+{{else}}
+<label for="resident">Resident</label>
+<select id="resident" name="resident" aria-describedby="access">
+<option value="_new">Create a new resident</option>
+{{range $i,$r:=$.Residents}}<option class="r{{$i}}" value="{{.ID}}"{{if eq $.Resident .ID}} selected{{end}}>{{.Name}} ({{.ID}})</option>{{end}}
+</select>
+<small id="access">A new resident starts with an empty inbox. An existing resident shares its messages and tasks.</small>
+<div class="new">
+<label for="name">New resident name</label>
+<input id="name" name="name" value="{{$.Name}}" maxlength="60">
+</div>
+{{range $i,$r:=$.Residents}}{{with index $.Tools $r.ID}}
+<fieldset class="grant{{$i}}">
+<legend>Optional access for <bdi>{{$r.Name}}</bdi></legend>
+<small>Each tool applies to all aliases you authorize for this resident. Leave everything unchecked for basic access.</small>
+{{range .}}<label><input type="checkbox" name="tools.{{$r.ID}}" value="{{.}}">{{label .}}</label>{{end}}
+</fieldset>
+{{end}}{{end}}
+<label for="owner_token">Owner token</label>
+<input id="owner_token" name="owner_token" type="password" required autocomplete="off" aria-describedby="token-help">
+<small id="token-help">Run <code>heimdall owner-token</code> on the host. Keep the token private.</small>
+<div class="actions">
+<button class="primary" name="action" value="approve">Approve connection</button>
+{{end}}
+<button name="action" value="deny" formnovalidate>Deny</button>
+</div>
+{{if not $.Waiting}}<a href="/oauth/authorize/continue?request={{.ID}}">Return to Herdr and CLI instructions</a>{{end}}
+</form>
+{{end}}
+</main>
+</body>
+</html>

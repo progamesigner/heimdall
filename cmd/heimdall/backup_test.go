@@ -35,7 +35,8 @@ func TestBackupRestore(t *testing.T) {
 		"INSERT INTO event_subs VALUES ('sub', 'a', 'inbox.message', 'https://example.com', 'secret', 1)",
 		"INSERT INTO verified_callbacks VALUES ('a', 'https://example.com', 1)",
 		"INSERT INTO oauth_clients VALUES ('client', 'hash', 'client', '[]', 1)",
-		"INSERT INTO oauth_grants VALUES ('grant', 'client', 'client', 'example.com', 'a', 'resource', 1, NULL)",
+		`INSERT INTO oauth_grants (id,client_id,client_name,redirect_host,resident,resource,created_ms,tools)
+ VALUES ('grant', 'client', 'client', 'example.com', 'a', 'resource', 1, '["memory_read"]')`,
 		"INSERT INTO oauth_tokens VALUES ('hash', 'grant', 'refresh', 1, NULL)",
 	} {
 		if _, err := s.DB().Exec(stmt); err != nil {
@@ -92,7 +93,7 @@ func TestBackupRestore(t *testing.T) {
 	}
 	for table, check := range map[string]struct{ column, want string }{
 		"event_subs": {"secret", "secret"}, "verified_callbacks": {"url", "https://example.com"},
-		"oauth_clients": {"secret_hash", "hash"}, "oauth_grants": {"client_id", "client"},
+		"oauth_clients": {"secret_hash", "hash"}, "oauth_grants": {"client_id || tools", `client["memory_read"]`},
 		"oauth_tokens": {"hash", "hash"},
 	} {
 		var got string

@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	_ "embed"
 	"html/template"
 	"net/http"
 
@@ -10,55 +11,44 @@ import (
 type pageData struct {
 	Title     string
 	Error     string
-	Info      string
-	Refresh   bool
+	Name      string
+	Resident  string
 	Waiting   bool
 	Request   *Request
 	CSRF      string
 	Residents []hub.Resident
+	Tools     map[string][]string
 }
 
-var pageTemplate = template.Must(template.New("page").Parse(`<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-{{if .Refresh}}<meta http-equiv="refresh" content="3">{{end}}
-<title>{{.Title}} · Heimdall</title>
-<style>
-body{font:15px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem;color:#1d1d1f;background:#f6f5f2}
-h1{font-size:1.3rem}.box{background:#fff;border:1px solid #ddd;border-radius:10px;padding:1rem 1.2rem;margin:1rem 0}
-.code{font:600 1.4rem ui-monospace,monospace;letter-spacing:.1em}.warn{color:#9a4b00}.err{color:#b00020}
-label{display:block;margin:.6rem 0 .2rem}input,select{width:100%;padding:.45rem;font:inherit;box-sizing:border-box}
-button{padding:.5rem 1.1rem;font:inherit;margin:.8rem .5rem 0 0;border-radius:6px;border:1px solid #888;background:#fff}
-button.go{background:#1d1d1f;color:#fff;border-color:#1d1d1f}small{color:#666}
-</style></head><body>
-<h1>{{.Title}}</h1>
-{{if .Error}}<p class="err">{{.Error}}</p>{{end}}
-{{if .Info}}<p>{{.Info}}</p>{{end}}
-{{with .Request}}
-<div class="box">
-<p><b>{{.ClientName}}</b> wants to act as one of your residents in Heimdall: read its inbox and report back to you.</p>
-<p>After you decide, this browser goes to <b>{{.RedirectHost}}</b>.</p>
-{{if .Localhost}}<p class="warn">That address is on this computer. Approve only if you just started this from an app here.</p>{{end}}
-<p>Request code <span class="code">{{.Code}}</span><br><small>Raven's Rest in Herdr shows the same code.</small></p>
-</div>
-{{end}}
-{{if and .Waiting .Request}}<p><a href="/oauth/authorize/approve?request={{.Request.ID}}">Approve here with the owner token</a></p>{{end}}
-{{if and .Request .CSRF}}
-<form method="post" action="/oauth/authorize">
-<input type="hidden" name="request" value="{{.Request.ID}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
-<label for="resident">Act as</label>
-<select id="resident" name="resident">
-<option value="_new">A new resident</option>
-{{range .Residents}}<option value="{{.ID}}">{{.Name}} ({{.ID}})</option>{{end}}
-</select>
-<label for="name">Name of the new resident</label>
-<input id="name" name="name" value="{{.Request.ClientName}}" maxlength="60">
-<label for="owner_token">Owner token</label>
-<input id="owner_token" name="owner_token" type="password" autocomplete="current-password">
-<small>From <code>heimdall owner-token</code>. Or approve it in Herdr or the CLI and <a href="/oauth/authorize/continue?request={{.Request.ID}}">wait for it here</a>.</small><br>
-<button class="go" name="action" value="approve">Approve</button><button name="action" value="deny">Deny</button>
-</form>
-{{end}}
-</body></html>`))
+//go:embed consent.html
+var consentHTML string
+
+var pageTemplate = template.Must(template.New("page").Funcs(template.FuncMap{"label": toolLabel}).Parse(consentHTML))
+
+var toolLabels = map[string]string{
+	"handoff":         "Send work and content to an internal agent",
+	"notify_owner":    "Send you notifications through Huginn",
+	"read_project":    "Read shared project notes",
+	"project_status":  "Read project summaries",
+	"memory_list":     "List shared notes",
+	"memory_read":     "Read shared notes",
+	"memory_search":   "Search shared notes",
+	"memory_create":   "Create notes",
+	"memory_update":   "Edit existing notes",
+	"memory_append":   "Add text to existing notes",
+	"ask_agent":       "Ask an internal agent a question",
+	"task_suggest":    "Suggest tasks",
+	"task_list":       "List tasks",
+	"schedule_create": "Create schedules",
+	"agent_result":    "Read internal agents’ results",
+}
+
+func toolLabel(name string) string {
+	if label := toolLabels[name]; label != "" {
+		return label
+	}
+	return name
+}
 
 func (s *Server) page(w http.ResponseWriter, status int, d pageData) {
 	h := w.Header()
@@ -73,6 +63,20 @@ func (s *Server) page(w http.ResponseWriter, status int, d pageData) {
 	}
 }
 
-func (s *Server) consentPage(w http.ResponseWriter, status int, req *Request, errMsg string) {
-	s.page(w, status, pageData{Title: "Connect " + req.ClientName, Error: errMsg, Request: req, CSRF: req.csrf, Residents: s.hub.Residents()})
+func (s *Server) consentPage(w http.ResponseWriter, r *http.Request, status int, req *Request, errMsg string) {
+	name := req.ClientName
+	if r.PostForm.Has("name") {
+		name = r.PostForm.Get("name")
+	}
+	residents := s.hub.Residents()
+	tools := make(map[string][]string)
+	if s.cfg.ToolNames != nil {
+		for _, resident := range residents {
+			tools[resident.ID] = s.cfg.ToolNames(resident.ID)
+		}
+	}
+	s.page(w, status, pageData{
+		Title: "Choose an identity", Error: errMsg, Request: req, CSRF: req.csrf,
+		Name: name, Resident: r.PostForm.Get("resident"), Residents: residents, Tools: tools,
+	})
 }
