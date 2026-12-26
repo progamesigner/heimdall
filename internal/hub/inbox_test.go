@@ -63,3 +63,17 @@ func BenchmarkInboxFor(b *testing.B) {
 		})
 	}
 }
+
+func TestInboxReadsCurrentTaskAndAckState(t *testing.T) {
+	s := newState()
+	s.apply(Ev{Seq: 1, Type: "resident.added", Actor: Owner, D: Data{ID: "a", Wake: &Wake{Type: "none"}}})
+	s.apply(Ev{Seq: 2, Type: "task.created", Actor: Owner, D: Data{ID: "T-1", To: "a"}})
+	s.apply(Ev{Seq: 3, Type: "message.sent", Actor: Owner, D: Data{ID: "M-1", To: "a", TaskID: "T-1"}})
+	before := s.inbox("a", 2, 1)[0]
+	s.apply(Ev{Seq: 4, Type: "task.status", Actor: "a", D: Data{ID: "T-1", Status: "completed"}})
+	s.apply(Ev{Seq: 5, Type: "inbox.acked", Actor: "a", D: Data{Seqs: []int64{3}}})
+	after := s.inbox("a", 2, 1)[0]
+	if before.Acked || before.Task == nil || before.Task.Status != "queued" || !after.Acked || after.Task == nil || after.Task.Status != "completed" {
+		t.Fatalf("before=%+v after=%+v", before, after)
+	}
+}

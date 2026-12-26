@@ -22,20 +22,12 @@ func (b *Bridge) Ask(ctx context.Context, id, resident, prompt string, options [
 	if !approval && !strings.HasPrefix(id, "Q-") {
 		return unavailable
 	}
-	found := false
-	for _, need := range b.Hub.NeedsYou(time.Now()) {
-		if need.ID == id && need.From == resident {
-			if approval {
-				prompt = fmt.Sprintf("Approval %s for resident %s\n%s", id, resident, need.Text)
-			}
-			found = true
-			break
-		}
-	}
-	if !found {
+	need, ok := b.Hub.PendingNeed(id, time.Now())
+	if !ok || need.From != resident {
 		return unavailable
 	}
 	if approval {
+		prompt = fmt.Sprintf("Approval %s for resident %s\n%s", id, resident, need.Text)
 		options = []string{"approve", "deny"}
 	}
 	body := map[string]any{"account": b.Account, "channel": b.Channel, "chat": b.Chat, "kind": "ask_user", "prompt": prompt, "free_text": len(options) == 0}
@@ -98,15 +90,12 @@ func (b *Bridge) pollInteractions(ctx context.Context) error {
 	if err := rows.Err(); err != nil || len(links) == 0 {
 		return err
 	}
-	pending := map[string]string{}
-	for _, need := range b.Hub.NeedsYou(time.Now()) {
-		pending[need.ID] = need.From
-	}
+	now := time.Now()
 	for _, l := range links {
 		if !b.Enabled(l.resident) || !interactionID.MatchString(l.remote) {
 			continue
 		}
-		if pending[l.local] == l.resident {
+		if need, ok := b.Hub.PendingNeed(l.local, now); ok && need.From == l.resident {
 			if _, err := b.Hub.Resident(l.resident); err != nil {
 				continue
 			}

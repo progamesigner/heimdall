@@ -48,20 +48,19 @@ type Hub struct {
 	log       *slog.Logger
 	mu        sync.RWMutex
 	state     *State
-	byToken   map[string]string // token hash -> resident id
 	listeners []func(Note)
 	changed   chan struct{} // closed and replaced on every change
 }
 
 // New replays the log into memory.
 func New(ctx context.Context, st *store.Store, log *slog.Logger) (*Hub, error) {
-	h := &Hub{store: st, log: log, state: newState(), byToken: map[string]string{}, changed: make(chan struct{})}
+	h := &Hub{store: st, log: log, state: newState(), changed: make(chan struct{})}
 	err := st.Replay(ctx, 0, func(raw store.Event) error {
 		e, err := decode(raw)
 		if err != nil {
 			return fmt.Errorf("event %d: %w", raw.Seq, err)
 		}
-		h.applyLocked(e)
+		h.state.apply(e)
 		return nil
 	})
 	if err != nil {
@@ -100,69 +99,40 @@ func (h *Hub) Poke() {
 	h.mu.Unlock()
 }
 
-func (h *Hub) applyLocked(e Ev) string {
-	to := h.state.apply(e)
-	switch e.Type {
-	case "resident.added", "resident.updated":
-		if e.D.TokenHash != "" {
-			h.dropTokens(e.D.ID)
-			h.byToken[e.D.TokenHash] = e.D.ID
-		}
-	case "resident.removed":
-		h.dropTokens(e.D.ID)
-	}
-	return to
-}
-
-func (h *Hub) dropTokens(id string) {
-	for k, v := range h.byToken {
-		if v == id {
-			delete(h.byToken, k)
-		}
-	}
-}
-
-// emitLocked appends and applies; the caller holds the lock and must call the returned func after unlocking.
-func (h *Hub) emitLocked(typ, actor string, d Data) (func(), error) {
-	raw, err := h.store.AppendWake(context.Background(), typ, actor, d, d.ID, d.wakeSecret)
-	if err != nil {
-		return nil, err
-	}
-	e := Ev{Seq: raw.Seq, At: raw.At, Type: typ, Actor: actor, D: d}
-	to := h.applyLocked(e)
-	n := Note{Event: e, Recipient: to}
-	if to != "" {
-		it := h.state.item(e, to)
-		n.Item = &it
-	}
-	close(h.changed)
-	h.changed = make(chan struct{})
-	listeners := slices.Clone(h.listeners)
-	return func() {
-		for _, fn := range listeners {
-			fn(n)
-		}
-	}, nil
-}
-
-// do runs a command under the lock and notifies listeners after it returns.
-func (h *Hub) do(fn func(emit func(typ, actor string, d Data) error) error) error {
-	var after []func()
-	err := func() error {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		return fn(func(typ, actor string, d Data) error {
-			notify, err := h.emitLocked(typ, actor, d)
-			if err == nil {
-				after = append(after, notify)
+// do publishes committed events in order after releasing the lock.
+func (h *Hub) do(fn func(emit func(string, string, Data) error) error) error {
+	h.mu.Lock()
+	var notes []Note
+	defer func() {
+		listeners := h.listeners
+		h.mu.Unlock()
+		for _, n := range notes {
+			for _, listen := range listeners {
+				listen(n)
 			}
-			return err
-		})
+		}
 	}()
-	for _, f := range after {
-		f()
-	}
-	return err
+	return fn(func(typ, actor string, d Data) error {
+		raw, err := h.store.AppendWake(context.Background(), typ, actor, d, d.ID, d.wakeSecret)
+		if err != nil {
+			return err
+		}
+		e := Ev{Seq: raw.Seq, At: raw.At, Type: typ, Actor: actor, D: d}
+		to := h.state.apply(e)
+		close(h.changed)
+		h.changed = make(chan struct{})
+		if len(h.listeners) > 0 {
+			n := Note{Event: e, Recipient: to}
+			if to != "" {
+				items := h.state.inboxes[to]
+				it := items[len(items)-1]
+				h.state.attachTask(&it, to)
+				n.Item = &it
+			}
+			notes = append(notes, n)
+		}
+		return nil
+	})
 }
 
 func hash(token string) string {
@@ -251,7 +221,7 @@ func (h *Hub) Authenticate(token string) (Resident, bool) {
 	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	r := h.state.Residents[h.byToken[hash(token)]]
+	r := h.state.Residents[h.state.byToken[hash(token)]]
 	if r == nil || !r.Active {
 		return Resident{}, false
 	}
@@ -321,11 +291,14 @@ func (h *Hub) checkAuthenticatedLocked(actor string, authenticated []Resident) e
 func (h *Hub) Residents() []Resident {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	var out []Resident
+	out := make([]Resident, 0, len(h.state.Residents))
 	for _, r := range h.state.Residents {
 		if r.Active {
 			out = append(out, *r)
 		}
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	slices.SortFunc(out, func(a, b Resident) int { return a.JoinedAt.Compare(b.JoinedAt) })
 	return out
@@ -362,11 +335,13 @@ func (h *Hub) OpenTasks(resident string) []Task {
 }
 
 func (h *Hub) openTasksLocked(resident string) []Task {
-	var out []Task
-	for _, t := range h.state.Tasks {
-		if t.To == resident && !Final(t.Status) {
-			out = append(out, *t)
-		}
+	tasks := h.state.open[resident]
+	if len(tasks) == 0 {
+		return nil
+	}
+	out := make([]Task, 0, len(tasks))
+	for _, t := range tasks {
+		out = append(out, *t)
 	}
 	slices.SortFunc(out, func(a, b Task) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	return out
@@ -409,6 +384,13 @@ func (h *Hub) NeedsYou(now time.Time) []Need {
 	return h.state.needsYou(now)
 }
 
+// PendingNeed checks one interaction without sorting the entire owner queue.
+func (h *Hub) PendingNeed(id string, now time.Time) (Need, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.state.pendingNeed(id, now)
+}
+
 func (h *Hub) Question(id string) (Question, bool) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
@@ -444,11 +426,11 @@ func (h *Hub) Snapshot(now time.Time) Snapshot {
 		ResidentNames: names,
 		Seq:           s.Seq,
 		NeedsYou:      s.needsYou(now),
-		Tasks:         recent(s.Tasks, func(t *Task) time.Time { return t.UpdatedAt }, 200),
-		Questions:     recent(s.Questions, func(q *Question) time.Time { return q.AskedAt }, 50),
-		Approvals:     recent(s.Approvals, func(a *Approval) time.Time { return a.RequestedAt }, 50),
-		Notices:       recent(s.Notices, func(n *Notice) time.Time { return n.PostedAt }, 50),
-		Messages:      recent(s.Messages, func(m *Message) time.Time { return m.At }, 100),
+		Tasks:         s.recentTasks.values(),
+		Questions:     s.recentQuestions.values(),
+		Approvals:     s.recentApprovals.values(),
+		Notices:       s.recentNotices.values(),
+		Messages:      s.recentMessages.values(),
 	}
 }
 
@@ -765,7 +747,7 @@ func (h *Hub) Ack(actor string, seqs []int64, authenticated ...Resident) (int, e
 		seen := map[int64]bool{}
 		var valid []int64
 		for _, s := range seqs {
-			if h.state.pending[actor][s] && !seen[s] {
+			if _, ok := h.state.pending[actor][s]; ok && !seen[s] {
 				seen[s] = true
 				valid = append(valid, s)
 			}

@@ -172,25 +172,33 @@ func decode(e store.Event) (Ev, error) {
 
 // State is the projection of the log. Hub guards it with its lock.
 type State struct {
-	Seq       int64
-	Residents map[string]*Resident
-	Tasks     map[string]*Task
-	Questions map[string]*Question
-	Approvals map[string]*Approval
-	Notices   map[string]*Notice
-	Messages  map[string]*Message
-	pending   map[string]map[int64]bool
-	idem      map[string]string // actor + "\x00" + operation + "\x00" + key -> entity id
-	counters  map[string]int
-	inboxes   map[string][]Ev  // resident -> deliveries, oldest first
-	order     map[string]int64 // entity id -> seq of its last change, to order equal timestamps
+	byToken         map[string]string
+	open            map[string]map[string]*Task
+	recentMessages  recent[Message]
+	recentNotices   recent[Notice]
+	recentApprovals recent[Approval]
+	recentQuestions recent[Question]
+	recentTasks     recent[Task]
+	Seq             int64
+	Residents       map[string]*Resident
+	Tasks           map[string]*Task
+	Questions       map[string]*Question
+	Approvals       map[string]*Approval
+	Notices         map[string]*Notice
+	Messages        map[string]*Message
+	pending         map[string]map[int64]int // resident -> sequence -> inbox offset
+	idem            map[string]string        // actor + "\x00" + operation + "\x00" + key -> entity id
+	counters        map[string]int
+	inboxes         map[string][]Item // resident -> deliveries, oldest first
+	needs           map[string]Need
 }
 
 func newState() *State {
 	return &State{
+		byToken: map[string]string{}, open: map[string]map[string]*Task{},
 		Residents: map[string]*Resident{}, Tasks: map[string]*Task{}, Questions: map[string]*Question{},
 		Approvals: map[string]*Approval{}, Notices: map[string]*Notice{}, Messages: map[string]*Message{},
-		pending: map[string]map[int64]bool{}, idem: map[string]string{}, counters: map[string]int{}, inboxes: map[string][]Ev{}, order: map[string]int64{},
+		pending: map[string]map[int64]int{}, idem: map[string]string{}, counters: map[string]int{}, inboxes: map[string][]Item{}, needs: map[string]Need{},
 	}
 }
 
@@ -211,23 +219,24 @@ func (s *State) bump(id string) {
 // apply folds one event in and returns the resident it is news for, if any.
 func (s *State) apply(e Ev) string {
 	s.Seq = e.Seq
+	var to string
+	it := Item{Seq: e.Seq, At: e.At, From: e.Actor}
 	d := e.D
 	if d.Idem != "" {
 		s.idem[e.Actor+"\x00"+e.Type+"\x00"+d.Idem] = d.ID
 	}
-	if d.ID != "" {
-		s.order[d.ID] = e.Seq
-	}
+
 	if r := s.Residents[e.Actor]; r != nil {
 		at := e.At
 		r.LastSeenAt = &at
 	}
 	switch e.Type {
 	case "resident.added":
-		s.Residents[d.ID] = &Resident{generation: e.Seq, ID: d.ID, Name: d.Name, Kind: d.Kind, Wake: *d.Wake, TokenHash: d.TokenHash, Active: true, JoinedAt: e.At}
-		if d.wakeSecret != nil {
-			s.Residents[d.ID].Wake.fill(*d.wakeSecret)
+		if old := s.Residents[d.ID]; old != nil {
+			delete(s.byToken, old.TokenHash)
 		}
+		s.Residents[d.ID] = &Resident{generation: e.Seq, ID: d.ID, Kind: d.Kind, Active: true, JoinedAt: e.At}
+		fallthrough
 	case "resident.updated":
 		if r := s.Residents[d.ID]; r != nil {
 			if d.Name != "" {
@@ -240,102 +249,139 @@ func (s *State) apply(e Ev) string {
 				}
 			}
 			if d.TokenHash != "" {
+				delete(s.byToken, r.TokenHash)
+				s.byToken[d.TokenHash] = r.ID
 				r.TokenHash = d.TokenHash
 			}
 		}
 	case "resident.removed":
 		if r := s.Residents[d.ID]; r != nil {
+			delete(s.byToken, r.TokenHash)
 			r.Active = false
 			r.Wake.fill(store.WakeSecret{})
 		}
 	case "task.created":
+		to = d.To
+		it.Kind, it.TaskID, it.Title, it.Text = "task", d.ID, d.Title, d.Body
 		s.bump(d.ID)
 		s.Tasks[d.ID] = &Task{ID: d.ID, To: d.To, From: e.Actor, Title: d.Title, Body: d.Body, Status: "queued", CreatedAt: e.At, UpdatedAt: e.At, ParentID: d.ParentID}
+		if s.open[d.To] == nil {
+			s.open[d.To] = map[string]*Task{}
+		}
+		s.open[d.To][d.ID] = s.Tasks[d.ID]
+		s.recentTasks.add(s.Tasks[d.ID], e.At, 200)
 	case "task.status":
+		delete(s.needs, d.ID)
 		if t := s.Tasks[d.ID]; t != nil {
+			old := t.UpdatedAt
 			t.Status, t.UpdatedAt = d.Status, e.At
+			if Final(t.Status) {
+				delete(s.open[t.To], t.ID)
+			} else {
+				s.open[t.To][t.ID] = t
+			}
+			if e.At.Before(old) {
+				// A clock rollback can bring an evicted task back into the window.
+				s.recentTasks = s.recentTasks[:0]
+				for _, task := range s.Tasks {
+					s.recentTasks.add(task, task.UpdatedAt, 200)
+				}
+			} else {
+				if i := slices.Index(s.recentTasks, entry[Task]{old, t}); i >= 0 {
+					s.recentTasks = slices.Delete(s.recentTasks, i, i+1)
+				}
+				s.recentTasks.add(t, e.At, 200)
+			}
+			if e.Actor == Owner && t.To != Owner {
+				to = t.To
+				it.Kind, it.TaskID, it.Text = "task_update", d.ID, "owner set status to "+d.Status
+				if d.Note != nil {
+					it.Text = withDetail(it.Text, *d.Note)
+				}
+			}
 			if d.Note != nil {
 				t.Note = d.Note
 			}
 			if d.Result != nil {
 				t.Result = d.Result
 			}
+			if t.To != Owner && (t.Status == "failed" || t.Status == "waiting") {
+				text := t.Title
+				if t.Note != nil {
+					text = withDetail(text, *t.Note)
+				}
+				s.needs[d.ID] = Need{order: e.Seq, Kind: "task." + t.Status, ID: t.ID, From: t.To, Text: text, At: e.At}
+			}
 		}
 	case "question.asked":
 		s.bump(d.ID)
 		s.Questions[d.ID] = &Question{ID: d.ID, From: e.Actor, TaskID: d.TaskID, Text: d.Text, Options: d.Options, AskedAt: e.At}
+		s.recentQuestions.add(s.Questions[d.ID], e.At, 50)
+		s.needs[d.ID] = Need{order: e.Seq, Kind: "question", ID: d.ID, From: e.Actor, Text: d.Text, At: e.At, TaskID: d.TaskID, Options: d.Options}
 	case "question.answered":
+		delete(s.needs, d.ID)
 		if q := s.Questions[d.ID]; q != nil {
+			to = q.From
+			it.Kind, it.QuestionID, it.Text, it.TaskID, it.Question = "answer", d.ID, d.Answer, q.TaskID, q.Text
 			a, at := d.Answer, e.At
 			q.Answer, q.AnsweredAt = &a, &at
 		}
 	case "approval.requested":
 		s.bump(d.ID)
 		s.Approvals[d.ID] = &Approval{binding: d.Binding, ID: d.ID, From: e.Actor, TaskID: d.TaskID, Action: d.Action, Detail: d.Detail, RequestedAt: e.At, ExpiresAt: *d.ExpiresAt}
+		s.recentApprovals.add(s.Approvals[d.ID], e.At, 50)
+		s.needs[d.ID] = Need{order: e.Seq, Kind: "approval", ID: d.ID, From: e.Actor, Text: withDetail(d.Action, d.Detail), At: e.At, TaskID: d.TaskID}
 	case "approval.consumed":
 		if a := s.Approvals[d.ID]; a != nil {
 			a.binding = ""
 		}
 	case "approval.decided":
+		delete(s.needs, d.ID)
 		if a := s.Approvals[d.ID]; a != nil {
 			at := e.At
+			to = a.From
+			it.Kind, it.ApprovalID, it.Text, it.TaskID, it.Action = "decision", d.ID, d.Decision, a.TaskID, a.Action
 			a.Decision, a.DecidedAt = d.Decision, &at
 		}
 	case "notice.posted":
 		s.bump(d.ID)
 		s.Notices[d.ID] = &Notice{ID: d.ID, From: e.Actor, Title: d.Title, Body: d.Body, URL: d.URL, PostedAt: e.At}
+		s.recentNotices.add(s.Notices[d.ID], e.At, 50)
+		s.needs[d.ID] = Need{order: e.Seq, Kind: "notice", ID: d.ID, From: e.Actor, Text: d.Title, At: e.At}
 	case "notice.dismissed":
+		delete(s.needs, d.ID)
 		if n := s.Notices[d.ID]; n != nil {
 			n.Dismissed = true
 		}
 	case "message.sent":
+		if s.Residents[d.To] != nil {
+			to = d.To
+			it.Kind, it.TaskID, it.Text = "message", d.TaskID, d.Text
+		}
 		s.bump(d.ID)
 		s.Messages[d.ID] = &Message{ID: d.ID, From: e.Actor, To: d.To, Text: d.Text, TaskID: d.TaskID, At: e.At}
+		s.recentMessages.add(s.Messages[d.ID], e.At, 100)
 	case "inbox.acked":
 		for _, seq := range d.Seqs {
-			delete(s.pending[e.Actor], seq)
+			if i, ok := s.pending[e.Actor][seq]; ok {
+				s.inboxes[e.Actor][i].Acked = true
+				delete(s.pending[e.Actor], seq)
+			}
 		}
 	case "wake.attempted":
 		if r := s.Residents[d.Resident]; r != nil {
 			r.LastWake = &WakeResult{At: e.At, OK: d.OK, Detail: d.Detail}
 		}
 	}
-	e.D.wakeSecret = nil
-	to := s.recipient(e)
+
 	if to != "" {
-		s.inboxes[to] = append(s.inboxes[to], e)
+		s.inboxes[to] = append(s.inboxes[to], it)
 		if s.pending[to] == nil {
-			s.pending[to] = map[int64]bool{}
+			s.pending[to] = map[int64]int{}
 		}
-		s.pending[to][e.Seq] = true
+		s.pending[to][e.Seq] = len(s.inboxes[to]) - 1
 	}
 	return to
-}
-
-// recipient says which resident an event is news for: that is the resident's inbox.
-func (s *State) recipient(e Ev) string {
-	d := e.D
-	switch e.Type {
-	case "task.created":
-		return d.To
-	case "message.sent":
-		if s.Residents[d.To] != nil {
-			return d.To
-		}
-	case "question.answered":
-		if q := s.Questions[d.ID]; q != nil {
-			return q.From
-		}
-	case "approval.decided":
-		if a := s.Approvals[d.ID]; a != nil {
-			return a.From
-		}
-	case "task.status":
-		if t := s.Tasks[d.ID]; t != nil && e.Actor == Owner && t.To != Owner {
-			return t.To
-		}
-	}
-	return ""
 }
 
 // TaskRef lets a fresh agent session see which task a reply is about.
@@ -363,57 +409,28 @@ type Item struct {
 	Acked      bool      `json:"acked"`
 }
 
-func (s *State) taskRef(id, resident string) *TaskRef {
-	t := s.Tasks[id]
-	if !t.readableBy(resident) {
-		return nil
-	}
-	return &TaskRef{ID: t.ID, Title: t.Title, Status: t.Status, Result: t.Result}
-}
-
-func (s *State) item(e Ev, resident string) Item {
-	d := e.D
-	it := Item{Seq: e.Seq, At: e.At, From: e.Actor, Kind: e.Type}
-	switch e.Type {
-	case "task.created":
-		it.Kind, it.TaskID, it.Title, it.Text = "task", d.ID, d.Title, d.Body
-	case "message.sent":
-		it.Kind, it.TaskID, it.Text, it.Task = "message", d.TaskID, d.Text, s.taskRef(d.TaskID, resident)
-	case "question.answered":
-		it.Kind, it.QuestionID, it.Text = "answer", d.ID, d.Answer
-		if q := s.Questions[d.ID]; q != nil {
-			it.TaskID, it.Question, it.Task = q.TaskID, q.Text, s.taskRef(q.TaskID, resident)
-		}
-	case "approval.decided":
-		it.Kind, it.ApprovalID, it.Text = "decision", d.ID, d.Decision
-		if a := s.Approvals[d.ID]; a != nil {
-			it.TaskID, it.Action, it.Task = a.TaskID, a.Action, s.taskRef(a.TaskID, resident)
-		}
-	case "task.status":
-		it.Kind, it.TaskID, it.Task = "task_update", d.ID, s.taskRef(d.ID, resident)
-		it.Text = "owner set status to " + d.Status
-		if d.Note != nil && *d.Note != "" {
-			it.Text += ": " + *d.Note
+// Task visibility and status are evaluated at read time.
+func (s *State) attachTask(it *Item, resident string) {
+	if it.TaskID != "" {
+		t := s.Tasks[it.TaskID]
+		if !t.readableBy(resident) {
+			it.TaskID = ""
+		} else if it.Kind != "task" {
+			it.Task = &TaskRef{ID: t.ID, Title: t.Title, Status: t.Status, Result: t.Result}
 		}
 	}
-	if it.TaskID != "" && !s.Tasks[it.TaskID].readableBy(resident) {
-		it.TaskID = ""
-	}
-	return it
 }
 
 func (s *State) inbox(resident string, after int64, limit int) []Item {
-	events := s.inboxes[resident]
-	start := sort.Search(len(events), func(i int) bool { return events[i].Seq > after })
-	n := min(limit, len(events)-start)
+	items := s.inboxes[resident]
+	start := sort.Search(len(items), func(i int) bool { return items[i].Seq > after })
+	n := min(limit, len(items)-start)
 	if n <= 0 {
 		return nil
 	}
-	out := make([]Item, n)
+	out := slices.Clone(items[start : start+n])
 	for i := range out {
-		e := events[start+i]
-		out[i] = s.item(e, resident)
-		out[i].Acked = !s.pending[resident][e.Seq]
+		s.attachTask(&out[i], resident)
 	}
 	return out
 }
@@ -434,34 +451,23 @@ type Need struct {
 	order   int64
 }
 
+func withDetail(text, detail string) string {
+	if detail != "" {
+		return text + ": " + detail
+	}
+	return text
+}
+
+func (s *State) pendingNeed(id string, now time.Time) (Need, bool) {
+	n, ok := s.needs[id]
+	return n, ok && (n.Kind != "approval" || s.Approvals[id].ExpiresAt.After(now))
+}
+
 func (s *State) needsYou(now time.Time) []Need {
 	var out []Need
-	for _, q := range s.Questions {
-		if q.Answer == nil {
-			out = append(out, Need{order: s.order[q.ID], Kind: "question", ID: q.ID, From: q.From, Text: q.Text, At: q.AskedAt, TaskID: q.TaskID, Options: q.Options})
-		}
-	}
-	for _, a := range s.Approvals {
-		if a.Decision == "" && a.ExpiresAt.After(now) {
-			text := a.Action
-			if a.Detail != "" {
-				text += ": " + a.Detail
-			}
-			out = append(out, Need{order: s.order[a.ID], Kind: "approval", ID: a.ID, From: a.From, Text: text, At: a.RequestedAt, TaskID: a.TaskID})
-		}
-	}
-	for _, n := range s.Notices {
-		if !n.Dismissed {
-			out = append(out, Need{order: s.order[n.ID], Kind: "notice", ID: n.ID, From: n.From, Text: n.Title, At: n.PostedAt})
-		}
-	}
-	for _, t := range s.Tasks {
-		if t.To != Owner && (t.Status == "failed" || t.Status == "waiting") {
-			text := t.Title
-			if t.Note != nil && *t.Note != "" {
-				text += ": " + *t.Note
-			}
-			out = append(out, Need{order: s.order[t.ID], Kind: "task." + t.Status, ID: t.ID, From: t.To, Text: text, At: t.UpdatedAt})
+	for id := range s.needs {
+		if n, ok := s.pendingNeed(id, now); ok {
+			out = append(out, n)
 		}
 	}
 	SortNeeds(out)
@@ -478,15 +484,27 @@ func SortNeeds(n []Need) {
 	})
 }
 
-func recent[T any](m map[string]*T, at func(*T) time.Time, limit int) []T {
-	all := make([]*T, 0, len(m))
-	for _, v := range m {
-		all = append(all, v)
+// Keep pointers so later answers, decisions and dismissals remain visible.
+type entry[T any] struct {
+	at    time.Time
+	value *T
+}
+
+type recent[T any] []entry[T]
+
+func (r *recent[T]) add(v *T, at time.Time, limit int) {
+	items := *r
+	i := sort.Search(len(items), func(i int) bool { return !items[i].at.After(at) })
+	if i < limit {
+		items = slices.Insert(items, i, entry[T]{at, v})
+		*r = items[:min(len(items), limit)]
 	}
-	slices.SortFunc(all, func(a, b *T) int { return at(b).Compare(at(a)) })
-	out := make([]T, 0, min(limit, len(all)))
-	for _, v := range all[:min(limit, len(all))] {
-		out = append(out, *v)
+}
+
+func (r recent[T]) values() []T {
+	out := make([]T, len(r))
+	for i, v := range r {
+		out[i] = *v.value
 	}
 	return out
 }
