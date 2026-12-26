@@ -176,3 +176,30 @@ func TestCLIShowsResidentNamesInReferences(t *testing.T) {
 		t.Fatal(task)
 	}
 }
+
+func TestBridgeConfig(t *testing.T) {
+	path := t.TempDir() + "/bridge.json"
+	t.Setenv("HEIMDALL_BRIDGE", path)
+	t.Setenv("HEIMDALL_HUGINN_TOKEN", "huginn")
+	t.Setenv("HEIMDALL_DISPATCH_TOKEN", "dispatch")
+	t.Setenv("HEIMDALL_MUNINN_TOKEN", "muninn")
+	if _, err := bridgeConfig(); err == nil {
+		t.Fatal("missing bridge file ignored")
+	}
+	for _, raw := range []string{`{"unknown":true}`, `{} {}`} {
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bridgeConfig(); err == nil {
+			t.Fatal("invalid bridge file accepted")
+		}
+	}
+	raw := `{"token":"old","dispatchToken":"old","memory":{"token":"old"},"residents":["agent"]}`
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := bridgeConfig()
+	if err != nil || cfg.Token != "huginn" || cfg.DispatchToken != "dispatch" || cfg.Memory.Token != "muninn" || len(cfg.Residents) != 1 {
+		t.Fatalf("bridge configuration did not apply file and environment: %v", err)
+	}
+}

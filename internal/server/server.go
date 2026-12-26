@@ -14,10 +14,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/progamesigner/heimdall/internal/events"
 	"github.com/progamesigner/heimdall/internal/hub"
+	"github.com/progamesigner/heimdall/internal/huginn"
 	"github.com/progamesigner/heimdall/internal/mcp"
 	"github.com/progamesigner/heimdall/internal/oauth"
 	"github.com/progamesigner/heimdall/internal/owner"
@@ -26,6 +28,7 @@ import (
 )
 
 type Config struct {
+	Huginn     huginn.Config
 	DataDir    string
 	PublicAddr string // MCP and OAuth
 	OwnerAddr  string
@@ -39,6 +42,8 @@ type Config struct {
 }
 
 type Server struct {
+	stopPoll   context.CancelFunc
+	poll       sync.WaitGroup
 	Hub        *hub.Hub
 	Events     *events.Events
 	Waker      *wake.Waker
@@ -70,6 +75,9 @@ func OwnerToken(dataDir string) (string, error) {
 }
 
 func Start(ctx context.Context, cfg Config) (*Server, error) {
+	if err := cfg.Huginn.Validate(); err != nil {
+		return nil, err
+	}
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
@@ -93,6 +101,9 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		}
 		cfg.OwnerToken = t
 	}
+	if cfg.OwnerToken != "" && (cfg.OwnerToken == cfg.Huginn.DispatchToken || cfg.OwnerToken == cfg.Huginn.Token || cfg.OwnerToken == cfg.Huginn.Memory.Token) {
+		return nil, errors.New("bridge credentials must differ from the owner token")
+	}
 	st, err := store.Open(ctx, filepath.Join(cfg.DataDir, "heimdall.db"))
 	if err != nil {
 		return nil, err
@@ -105,16 +116,21 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	s := &Server{Hub: h, store: st, lock: lock, OwnerToken: cfg.OwnerToken}
 	s.Events = events.New(h, st.DB(), cfg.Log, events.Options{AllowInsecure: cfg.AllowInsecure, Backoff: cfg.EventsBackoff})
 	cfg.Wake.AllowInsecure = cfg.AllowInsecure
-	s.OAuth = oauth.New(h, st.DB(), cfg.Log, oauth.Config{Issuer: cfg.PublicURL, OwnerToken: cfg.OwnerToken, AllowInsecure: cfg.AllowInsecure})
+	bridge := &huginn.Bridge{Config: cfg.Huginn, Hub: h, DB: st.DB(), Log: cfg.Log}
+	handler := &mcp.Handler{Bridge: bridge, Hub: h, Events: s.Events, Log: cfg.Log}
+	s.OAuth = oauth.New(h, st.DB(), cfg.Log, oauth.Config{Issuer: cfg.PublicURL, OwnerToken: cfg.OwnerToken, AllowInsecure: cfg.AllowInsecure, ToolNames: handler.ToolNames})
+	handler.OAuth = s.OAuth
 
 	pub := http.NewServeMux()
-	handler := &mcp.Handler{Hub: h, Events: s.Events, OAuth: s.OAuth, Log: cfg.Log}
 	pub.Handle("/mcp", handler)
 	pub.Handle("/mcp/{token}", handler)
 	pub.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 	s.OAuth.Routes(pub)
 
 	own := http.NewServeMux()
+	if bridge.DispatchToken != "" {
+		own.Handle("/mcp", mcp.Private(h, bridge.DispatchToken, bridge.Residents))
+	}
 	(&owner.API{Hub: h, Events: s.Events, OAuth: s.OAuth, Token: cfg.OwnerToken, Log: cfg.Log}).Routes(own)
 
 	pl, err := net.Listen("tcp", cfg.PublicAddr)
@@ -132,6 +148,11 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	s.public = &http.Server{Handler: pub, ReadHeaderTimeout: 10 * time.Second}
 	s.owner = &http.Server{Handler: own, ReadHeaderTimeout: 10 * time.Second}
 	s.Waker = wake.New(h, cfg.Log, cfg.Wake)
+	if bridge.URL != "" {
+		pollCtx, stop := context.WithCancel(ctx)
+		s.stopPoll = stop
+		s.poll.Go(func() { bridge.Poll(pollCtx) })
+	}
 	go func() { _ = s.public.Serve(pl) }()
 	go func() { _ = s.owner.Serve(ol) }()
 	started = true
@@ -147,6 +168,10 @@ func (s *Server) Close() error {
 	defer cancel()
 	_ = s.public.Shutdown(ctx)
 	_ = s.owner.Shutdown(ctx)
+	if s.stopPoll != nil {
+		s.stopPoll()
+		s.poll.Wait()
+	}
 	s.Waker.Stop()
 	s.Events.Settle()
 	err := s.store.Close()
