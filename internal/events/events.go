@@ -298,6 +298,23 @@ func (ev *Events) Unsubscribe(ctx context.Context, resident string, p Params, au
 	return map[string]any{}, err
 }
 
+// Subscribers reads all active subscriptions at the same instant for the owner view.
+func (ev *Events) Subscribers(now time.Time) map[string]bool {
+	rows, err := ev.db.Query("SELECT DISTINCT resident FROM event_subs WHERE expires_ms > ?", now.UnixMilli())
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	active := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			active[id] = true
+		}
+	}
+	return active
+}
+
 // Subscribed reports whether the resident has a live subscription.
 func (ev *Events) Subscribed(resident string) bool {
 	var n int
