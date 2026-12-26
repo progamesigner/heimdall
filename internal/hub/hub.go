@@ -578,6 +578,26 @@ type DispatchInput struct {
 }
 
 func (h *Hub) Dispatch(in DispatchInput) (Task, error) {
+	return h.dispatch(in, "")
+}
+
+func (h *Hub) DispatchWithReceipt(in DispatchInput) (Task, string, error) {
+	receipt := newToken("hd_")
+	task, err := h.dispatch(in, hash(receipt))
+	return task, receipt, err
+}
+
+func (h *Hub) DispatchStatus(receipt string) (Task, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	id, ok := h.onceLocked(Owner, "task.created", hash(receipt))
+	if !ok {
+		return Task{}, false
+	}
+	return *h.state.Tasks[id], true
+}
+
+func (h *Hub) dispatch(in DispatchInput, receiptHash string) (Task, error) {
 	var out Task
 	err := h.do(func(emit func(string, string, Data) error) error {
 		if _, err := h.residentLocked(in.To); err != nil {
@@ -597,7 +617,7 @@ func (h *Hub) Dispatch(in DispatchInput) (Task, error) {
 			return err
 		}
 		id := h.state.nextID("T")
-		if err := emit("task.created", Owner, Data{ID: id, To: in.To, Title: title, Body: body, ParentID: in.ParentID}); err != nil {
+		if err := emit("task.created", Owner, Data{ID: id, To: in.To, Title: title, Body: body, ParentID: in.ParentID, Idem: receiptHash}); err != nil {
 			return err
 		}
 		out = *h.state.Tasks[id]
