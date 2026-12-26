@@ -19,7 +19,7 @@ import (
 var migrationFiles embed.FS
 
 // Migrations only go forward; to undo one, add another.
-var migrations = []string{"0001_baseline.sql", "0002_spent_codes.sql", "0003_wake_secrets.sql"}
+var migrations = []string{"0001_baseline.sql", "0002_spent_codes.sql", "0003_wake_secrets.sql", "0004_interactions.sql"}
 
 // Event is one row of the log.
 type Event struct {
