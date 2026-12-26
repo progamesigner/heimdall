@@ -56,16 +56,16 @@ type Hub struct {
 // New replays the log into memory.
 func New(ctx context.Context, st *store.Store, log *slog.Logger) (*Hub, error) {
 	h := &Hub{store: st, log: log, state: newState(), byToken: map[string]string{}, changed: make(chan struct{})}
-	events, err := st.Since(ctx, 0)
-	if err != nil {
-		return nil, err
-	}
-	for _, raw := range events {
+	err := st.Replay(ctx, 0, func(raw store.Event) error {
 		e, err := decode(raw)
 		if err != nil {
-			return nil, fmt.Errorf("event %d: %w", raw.Seq, err)
+			return fmt.Errorf("event %d: %w", raw.Seq, err)
 		}
 		h.applyLocked(e)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	secrets, err := st.WakeSecrets(ctx)
 	if err != nil {

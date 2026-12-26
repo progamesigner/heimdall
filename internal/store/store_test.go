@@ -3,8 +3,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 )
 
 func TestUpgradeBaselinePreservesOAuthData(t *testing.T) {
@@ -66,5 +69,33 @@ func TestUpgradeBaselinePreservesOAuthData(t *testing.T) {
 	}
 	if grant != "grant" {
 		t.Fatal("spent code did not survive reopening", grant)
+	}
+}
+
+func TestReplayStopsOnVisitorErrorAndReleasesConnection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "replay.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for i := range 3 {
+		if _, err := s.Append(ctx, "test", "owner", i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop := errors.New("stop")
+	var visited []int64
+	err = s.Replay(ctx, 1, func(e Event) error {
+		visited = append(visited, e.Seq)
+		return stop
+	})
+	if err != stop || !slices.Equal(visited, []int64{2}) {
+		t.Fatalf("visited %v: %v", visited, err)
+	}
+	events, err := s.Since(ctx, 1)
+	if err != nil || len(events) != 2 || events[1].Seq != 3 {
+		t.Fatalf("read after stop: %v %v", events, err)
 	}
 }

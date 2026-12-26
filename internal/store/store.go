@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -81,14 +80,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		for stmt := range strings.SplitSeq(string(raw), ";") {
-			if strings.TrimSpace(stripComments(stmt)) == "" {
-				continue
-			}
-			if _, err := tx.ExecContext(ctx, stmt); err != nil {
-				_ = tx.Rollback()
-				return fmt.Errorf("migration %d: %w", v, err)
-			}
+		if _, err := tx.ExecContext(ctx, string(raw)); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("migration %d: %w", v, err)
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?, ?)`, v, time.Now().UnixMilli()); err != nil {
 			_ = tx.Rollback()
@@ -99,16 +93,6 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 	}
 	return nil
-}
-
-func stripComments(stmt string) string {
-	var keep []string
-	for line := range strings.SplitSeq(stmt, "\n") {
-		if !strings.HasPrefix(strings.TrimSpace(line), "--") {
-			keep = append(keep, line)
-		}
-	}
-	return strings.Join(keep, "\n")
 }
 
 // WakeSecret holds the credentials a wake config needs; they live in a side table, not the log.
@@ -175,24 +159,36 @@ func (s *Store) WakeSecrets(ctx context.Context) (map[string]WakeSecret, error) 
 
 // Since returns every event after seq, oldest first.
 func (s *Store) Since(ctx context.Context, seq int64) ([]Event, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT seq, at_ms, type, actor, data FROM events WHERE seq > ? ORDER BY seq`, seq)
+	var out []Event
+	err := s.Replay(ctx, seq, func(e Event) error { out = append(out, e); return nil })
 	if err != nil {
 		return nil, err
 	}
+	return out, nil
+}
+
+// Replay holds the database connection while visiting events in log order.
+func (s *Store) Replay(ctx context.Context, seq int64, visit func(Event) error) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT seq, at_ms, type, actor, data FROM events WHERE seq > ? ORDER BY seq`, seq)
+	if err != nil {
+		return err
+	}
 	defer rows.Close()
-	var out []Event
+
 	for rows.Next() {
 		var e Event
 		var ms int64
-		var data string
+		var data []byte
 		if err := rows.Scan(&e.Seq, &ms, &e.Type, &e.Actor, &data); err != nil {
-			return nil, err
+			return err
 		}
 		e.At = time.UnixMilli(ms).UTC()
-		e.Data = json.RawMessage(data)
-		out = append(out, e)
+		e.Data = data
+		if err := visit(e); err != nil {
+			return err
+		}
 	}
-	return out, rows.Err()
+	return rows.Err()
 }
 
 // RevokeResident removes connections and callback secrets before a resident ID can be reused.
