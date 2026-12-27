@@ -18,7 +18,7 @@ import (
 var migrationFiles embed.FS
 
 // Migrations only go forward; to undo one, add another.
-var migrations = []string{"0001_baseline.sql", "0002_spent_codes.sql", "0003_wake_secrets.sql", "0004_interactions.sql", "0005_grant_tools.sql", "0006_remove_bridge.sql"}
+var migrations = []string{"0001_baseline.sql", "0002_spent_codes.sql", "0003_wake_secrets.sql", "0004_interactions.sql", "0005_grant_tools.sql", "0006_remove_bridge.sql", "0007_agents.sql"}
 
 // Event is one row of the log.
 type Event struct {
@@ -48,7 +48,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	// One connection serializes writers, which SQLite needs anyway.
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db}
-	if err := s.migrate(ctx); err != nil {
+	if err := s.migrate(ctx, path); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -60,7 +60,7 @@ func (s *Store) Close() error { return s.db.Close() }
 // DB is for the side tables (subscriptions, OAuth); the event log goes through Append.
 func (s *Store) DB() *sql.DB { return s.db }
 
-func (s *Store) migrate(ctx context.Context) error {
+func (s *Store) migrate(ctx context.Context, path string) error {
 	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL)`); err != nil {
 		return err
 	}
@@ -70,6 +70,12 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	if current > len(migrations) {
 		return fmt.Errorf("database schema is version %d, newer than this heimdall knows (%d); upgrade heimdall", current, len(migrations))
+	}
+	if current > 0 && current < len(migrations) {
+		// Older builds cannot read a migrated file, so keep one they can restore.
+		if err := Backup(ctx, path, fmt.Sprintf("%s.v%d-%d.bak", path, current, time.Now().UnixMilli())); err != nil {
+			return fmt.Errorf("back up before migrating: %w", err)
+		}
 	}
 	for v := current + 1; v <= len(migrations); v++ {
 		raw, err := migrationFiles.ReadFile("migrations/" + migrations[v-1])
@@ -100,13 +106,9 @@ type WakeSecret struct {
 	Bearer, Secret, Token string
 }
 
-// Append writes one event and returns it with its sequence number.
-func (s *Store) Append(ctx context.Context, typ, actor string, data any) (Event, error) {
-	return s.AppendWake(ctx, typ, actor, data, "", nil)
-}
-
-// AppendWake writes one event and, when ws is set, the resident's wake secret in the same transaction.
-func (s *Store) AppendWake(ctx context.Context, typ, actor string, data any, resident string, ws *WakeSecret) (Event, error) {
+// Append writes one event and returns it with its sequence number. also, when set, changes side
+// tables in the same transaction.
+func (s *Store) Append(ctx context.Context, typ, actor string, data any, also func(*sql.Tx) error) (Event, error) {
 	raw, err := json.Marshal(data)
 	if err != nil {
 		return Event{}, err
@@ -123,12 +125,8 @@ func (s *Store) AppendWake(ctx context.Context, typ, actor string, data any, res
 	if err != nil {
 		return Event{}, err
 	}
-	if ws != nil {
-		q, args := `DELETE FROM wake_secrets WHERE resident = ?`, []any{resident}
-		if *ws != (WakeSecret{}) {
-			q, args = `INSERT OR REPLACE INTO wake_secrets (resident, bearer, secret, token) VALUES (?, ?, ?, ?)`, []any{resident, ws.Bearer, ws.Secret, ws.Token}
-		}
-		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+	if also != nil {
+		if err := also(tx); err != nil {
 			return Event{}, err
 		}
 	}
@@ -138,9 +136,32 @@ func (s *Store) AppendWake(ctx context.Context, typ, actor string, data any, res
 	return Event{Seq: seq, At: at, Type: typ, Actor: actor, Data: raw}, nil
 }
 
-// WakeSecrets returns every stored wake secret by resident.
+// SaveWakeSecret replaces an agent's wake credentials; empty ones need no row.
+func SaveWakeSecret(tx *sql.Tx, agent string, ws WakeSecret) error {
+	if ws == (WakeSecret{}) {
+		_, err := tx.Exec(`DELETE FROM wake_secrets WHERE agent = ?`, agent)
+		return err
+	}
+	_, err := tx.Exec(`INSERT OR REPLACE INTO wake_secrets (agent, bearer, secret, token) VALUES (?, ?, ?, ?)`, agent, ws.Bearer, ws.Secret, ws.Token)
+	return err
+}
+
+// Disconnect ends an agent's OAuth grants and forgets its callbacks and wake credentials.
+func Disconnect(tx *sql.Tx, agent string) error {
+	if _, err := tx.Exec(`UPDATE oauth_grants SET revoked_ms = ? WHERE agent = ? AND revoked_ms IS NULL`, time.Now().UnixMilli(), agent); err != nil {
+		return err
+	}
+	for _, table := range []string{"event_subs", "verified_callbacks", "wake_secrets"} {
+		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE agent = ?`, agent); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// WakeSecrets returns every stored wake secret by agent.
 func (s *Store) WakeSecrets(ctx context.Context) (map[string]WakeSecret, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT resident, bearer, secret, token FROM wake_secrets`)
+	rows, err := s.db.QueryContext(ctx, `SELECT agent, bearer, secret, token FROM wake_secrets`)
 	if err != nil {
 		return nil, err
 	}
@@ -189,22 +210,4 @@ func (s *Store) Replay(ctx context.Context, seq int64, visit func(Event) error) 
 		}
 	}
 	return rows.Err()
-}
-
-// RevokeResident removes connections and callback secrets before a resident ID can be reused.
-func (s *Store) RevokeResident(ctx context.Context, id string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `UPDATE oauth_grants SET revoked_ms = ? WHERE resident = ? AND revoked_ms IS NULL`, time.Now().UnixMilli(), id); err != nil {
-		return err
-	}
-	for _, table := range []string{"event_subs", "verified_callbacks", "wake_secrets"} {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE resident = ?`, id); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
 }

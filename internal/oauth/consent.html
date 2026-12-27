@@ -45,7 +45,7 @@ Heimdall
 <h1>{{.Title}}</h1>
 {{if .Error}}<p class="warn" role="alert">{{.Error}}</p>{{end}}
 {{with .Request}}
-<p><strong><bdi>{{.ClientName}}</bdi></strong> wants to read one resident’s inbox, update tasks and send you messages and approval requests.</p>
+<p><strong><bdi>{{.ClientName}}</bdi></strong> wants to act as one agent: read its inbox, update its assignments, message you and the agents it may contact, and ask for approvals.</p>
 <p>Check the return address before you decide. The app chose its own name.</p>
 <strong><bdi>{{.RedirectHost}}</bdi></strong>
 {{if .Localhost}}<p class="warn">This address is on your device. Only approve if you started the connection in a local app.</p>{{end}}
@@ -54,20 +54,20 @@ Heimdall
 <input type="hidden" name="request" value="{{.ID}}">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 {{if $.Waiting}}
-<p>Match this code in Raven’s Rest in Herdr and approve there. To create a new resident from the terminal, run</p>
+<p>Match this code in Raven’s Rest in Herdr and approve there. To create a new agent from the terminal, run</p>
 <code class="command" dir="ltr">heimdall connect approve {{.ID}}</code>
 <p class="hint">Keep this tab open. After approval, you’ll return to the app automatically.</p>
 <div class="actions">
 <a class="primary" href="/oauth/authorize/approve?request={{.ID}}">Choose access with owner token</a>
 {{else}}
-<label for="resident">Resident</label>
-<select id="resident" name="resident" aria-describedby="access">
-<option value="_new">Create a new resident</option>
-{{range $.Residents}}<option value="{{.ID}}"{{if eq $.Resident .ID}} selected{{end}}>{{.Name}} ({{.ID}})</option>{{end}}
+<label for="agent">Agent</label>
+<select id="agent" name="agent" aria-describedby="access">
+<option value="_new">Create a new agent</option>
+{{range $.Agents}}<option value="{{.ID}}"{{if eq $.Agent .ID}} selected{{end}}>{{.Name}} (@{{.Handle}})</option>{{end}}
 </select>
-<small id="access">A new resident starts with an empty inbox. An existing resident shares its messages and tasks.</small>
+<small id="access">A new agent starts with an empty inbox and can reach only you. An existing agent shares its messages, assignments and contacts.</small>
 <div class="new">
-<label for="name">New resident name</label>
+<label for="name">New agent name</label>
 <input id="name" name="name" value="{{$.Name}}" maxlength="60">
 </div>
 <label for="owner_token">Owner token</label>

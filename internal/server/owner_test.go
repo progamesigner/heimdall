@@ -10,12 +10,12 @@ import (
 
 func TestOwnerAPINeedsTheOwnerToken(t *testing.T) {
 	h := start(t)
-	token := addResident(t, h, "grok", nil)
+	token := addAgent(t, h, "grok", nil)
 	if s, _ := h.owner("GET", "/api/state", nil, "ho_wrong"); s != 401 {
 		t.Fatal(s)
 	}
 	if s, _ := h.owner("GET", "/api/state", nil, token); s != 401 {
-		t.Fatal("resident tokens must not work on the owner API", s)
+		t.Fatal("agent tokens must not work on the owner API", s)
 	}
 	if s, _ := h.owner("GET", "/api/state", nil); s != 200 {
 		t.Fatal(s)
@@ -24,8 +24,8 @@ func TestOwnerAPINeedsTheOwnerToken(t *testing.T) {
 
 func TestSnapshotHasNoSecrets(t *testing.T) {
 	h := start(t)
-	h.owner("POST", "/api/residents", map[string]any{"name": "grok", "wake": map[string]any{"type": "webhook", "url": "https://example.com/hook", "bearer": "SECRET_BEARER", "secret": secret(t)}})
-	h.owner("POST", "/api/residents", map[string]any{"name": "claude", "wake": map[string]any{"type": "claude_routine", "routineId": "trig_1", "token": "SECRET_ROUTINE"}})
+	h.owner("POST", "/api/agents", map[string]any{"name": "grok", "wake": map[string]any{"type": "webhook", "url": "https://example.com/hook", "bearer": "SECRET_BEARER", "secret": secret(t)}})
+	h.owner("POST", "/api/agents", map[string]any{"name": "claude", "wake": map[string]any{"type": "claude_routine", "routineId": "trig_1", "token": "SECRET_ROUTINE"}})
 	_, state := h.owner("GET", "/api/state", nil)
 	raw, _ := json.Marshal(state)
 	for _, needle := range []string{"SECRET_BEARER", "SECRET_ROUTINE", "whsec_", "tokenHash", "TokenHash"} {
@@ -38,48 +38,94 @@ func TestSnapshotHasNoSecrets(t *testing.T) {
 	}
 }
 
+// Protects the owner's side of every exchange, over HTTP.
 func TestOwnerLoop(t *testing.T) {
 	h := start(t)
-	status, add := h.owner("POST", "/api/residents", map[string]any{"name": "grok", "kind": "grok_bot"})
+	status, add := h.owner("POST", "/api/agents", map[string]any{"id": "chosen", "name": "Grok", "kind": "grok_bot", "description": "finds flights"})
 	token, _ := add["token"].(string)
-	if status != 201 || !strings.HasPrefix(token, "hr_") {
+	agent, _ := add["agent"].(map[string]any)
+	if status != 201 || !strings.HasPrefix(token, "hr_") || agent["handle"] != "grok" || agent["id"] == "chosen" {
 		t.Fatal(status, add)
 	}
-	_, task := h.owner("POST", "/api/tasks", map[string]any{"to": h.residentID("grok"), "title": "Find flights"})
-	if s, _ := h.owner("POST", "/api/tasks", map[string]any{"to": "ghost", "title": "x"}); s != 404 {
-		t.Fatal(s)
-	}
-	q := structured(h.tool(token, "ask_owner", map[string]any{"text": "Budget?", "options": []string{"low", "high"}}))
-	ap := structured(h.tool(token, "request_approval", map[string]any{"action": "book flight"}))
-	n := structured(h.tool(token, "post_notice", map[string]any{"title": "Price drop"}))
-	_, state := h.owner("GET", "/api/state", nil)
-	var kinds []string
-	for _, x := range state["needsYou"].([]any) {
-		kinds = append(kinds, x.(map[string]any)["kind"].(string))
-	}
-	if strings.Join(kinds, ",") != "question,approval,notice" {
-		t.Fatal(kinds)
-	}
-	if u := state["residents"].([]any)[0].(map[string]any)["unacked"]; u != float64(1) {
-		t.Fatal(u)
-	}
-	expect := func(method, path string, body any, want int) {
+	expect := func(method, path string, body any, want int) map[string]any {
 		t.Helper()
-		if s, out := h.owner(method, path, body); s != want {
+		s, out := h.owner(method, path, body)
+		if s != want {
 			t.Fatalf("%s %s: %d %v", method, path, s, out)
 		}
+		return out
 	}
-	expect("POST", "/api/questions/"+q["id"].(string)+"/answer", map[string]any{"answer": "mid"}, 400)
-	expect("POST", "/api/questions/"+q["id"].(string)+"/answer", map[string]any{"answer": "low"}, 200)
-	expect("POST", "/api/questions/"+q["id"].(string)+"/answer", map[string]any{"answer": "low"}, 409)
-	expect("POST", "/api/approvals/"+ap["id"].(string)+"/decide", map[string]any{"decision": "approve"}, 200)
-	expect("POST", "/api/notices/"+n["id"].(string)+"/dismiss", nil, 200)
-	h.tool(token, "task_update", map[string]any{"taskId": task["id"], "status": "completed", "result": "BR123"})
-	expect("POST", "/api/tasks/"+task["id"].(string)+"/status", map[string]any{"status": "queued", "note": "cheaper please"}, 200)
-	if _, s := h.owner("GET", "/api/state", nil); len(s["needsYou"].([]any)) != 0 {
-		t.Fatal(s["needsYou"])
+	work := expect("POST", "/api/messages", map[string]any{"to": []string{"@grok"}, "type": "assignment", "title": "Find flights"}, 201)
+	expect("POST", "/api/messages", map[string]any{"to": []string{"@ghost"}, "content": "x"}, 404)
+	send := func(args map[string]any) string {
+		args["to"] = []string{"@owner"}
+		return structured(h.tool(token, "send", args))["id"].(string)
 	}
+	q := send(map[string]any{"type": "question", "content": "Budget?", "options": []string{"low", "high"}})
+	expect("POST", "/api/messages/"+q+"/reply", map[string]any{"content": "mid"}, 400)
+	expect("POST", "/api/messages/"+q+"/reply", map[string]any{"content": "low"}, 201)
+	expect("POST", "/api/messages/"+q+"/reply", map[string]any{"content": "low"}, 409)
+	n := send(map[string]any{"type": "notice", "title": "Price drop"})
+	expect("POST", "/api/messages/"+n+"/dismiss", nil, 200)
+
+	path := "/api/assignments/" + work["id"].(string)
+	h.tool(token, "assignment_update", map[string]any{"assignmentId": work["id"], "status": "completed", "result": "BR123"})
+	if got := expect("GET", path, nil, 200); got["result"] != "BR123" {
+		t.Fatal(got)
+	}
+	expect("PATCH", path, map[string]any{"status": "queued", "note": "cheaper please"}, 200)
+	expect("DELETE", "/api/agents/@grok", nil, 200)
+	expect("DELETE", "/api/agents/@grok", nil, 404)
 	expect("GET", "/api/nope", nil, 404)
+}
+
+// Protects Raven's Rest, which ships separately and still uses the older routes and names.
+func TestRavensRestContract(t *testing.T) {
+	h := start(t)
+	token := addAgent(t, h, "grok", nil)
+	h.assign("grok", "Find flights")
+	id := func(tool string, args map[string]any) string {
+		return structured(h.tool(token, tool, args))["id"].(string)
+	}
+	owner := []string{"@owner"}
+	q := id("send", map[string]any{"to": owner, "type": "question", "content": "Budget?", "options": []string{"low", "high"}})
+	p := id("request_approval", map[string]any{"action": "book"})
+	n := id("send", map[string]any{"to": owner, "type": "notice", "title": "Price drop"})
+	_, state := h.owner("GET", "/api/state", nil)
+	var needs []string
+	for _, x := range state["needsYou"].([]any) {
+		need := x.(map[string]any)
+		if need["from"] != h.agentID("grok") || need["at"] == nil {
+			t.Fatal(need)
+		}
+		needs = append(needs, need["kind"].(string)+" "+need["id"].(string)+" "+need["text"].(string))
+	}
+	if got := strings.Join(needs, ", "); got != "question "+q+" Budget?, approval "+p+" book, notice "+n+" Price drop" {
+		t.Fatal(got)
+	}
+	r := state["residents"].([]any)[0].(map[string]any)
+	if r["id"] != h.agentID("grok") || r["name"] != "grok" || r["kind"] != "generic" || r["active"] != true || r["unacked"] != float64(1) ||
+		r["subscribed"] != false || r["wake"].(map[string]any)["type"] != "none" || r["lastSeenAt"] == nil {
+		t.Fatal(r)
+	}
+	if state["residentNames"].(map[string]any)[h.agentID("grok")] != "grok" || state["seq"] == nil {
+		t.Fatal(state)
+	}
+	for _, call := range []struct {
+		path string
+		body any
+	}{
+		{"/api/questions/" + q + "/answer", map[string]string{"answer": "low"}},
+		{"/api/approvals/" + p + "/decide", map[string]string{"decision": "approve"}},
+		{"/api/notices/" + n + "/dismiss", nil},
+	} {
+		if status, out := h.owner("POST", call.path, call.body); status != 200 {
+			t.Fatal(call.path, status, out)
+		}
+	}
+	if _, state = h.owner("GET", "/api/state", nil); len(state["needsYou"].([]any)) != 0 {
+		t.Fatal(state["needsYou"])
+	}
 }
 
 func TestWaitLongPolls(t *testing.T) {
@@ -87,7 +133,7 @@ func TestWaitLongPolls(t *testing.T) {
 	_, s := h.owner("GET", "/api/state", nil)
 	seq := int64(s["seq"].(float64))
 	started := time.Now()
-	go func() { time.Sleep(150 * time.Millisecond); addResident(t, h, "late", nil) }()
+	go func() { time.Sleep(150 * time.Millisecond); addAgent(t, h, "late", nil) }()
 	_, r := h.owner("GET", "/api/wait?since="+itoa(seq)+"&timeout=10", nil)
 	if int64(r["seq"].(float64)) <= seq || time.Since(started) > 3*time.Second {
 		t.Fatal(r, time.Since(started))
@@ -107,7 +153,7 @@ func TestOwnerBodySizeLimit(t *testing.T) {
 			h := start(t)
 			prefix := `{"name":"app"}`
 			raw := prefix + strings.Repeat(" ", (1<<20)-len(prefix)) + extra
-			req, err := http.NewRequest("POST", h.OwnerURL+"/api/residents", strings.NewReader(raw))
+			req, err := http.NewRequest("POST", h.OwnerURL+"/api/agents", strings.NewReader(raw))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -124,19 +170,9 @@ func TestOwnerBodySizeLimit(t *testing.T) {
 			if res.StatusCode != want {
 				t.Fatalf("status: %d, want %d", res.StatusCode, want)
 			}
-			if extra != "" && len(h.Hub.Residents()) != 0 {
-				t.Fatal("oversized request created a resident")
+			if extra != "" && len(h.Hub.Agents()) != 0 {
+				t.Fatal("oversized request created an agent")
 			}
 		})
-	}
-}
-
-func TestOwnerRejectsCallerSuppliedResidentID(t *testing.T) {
-	h := start(t)
-	if status, out := h.owner("POST", "/api/residents", map[string]any{"id": "chosen", "name": "Same"}); status != 400 || out["error"] != "invalid" {
-		t.Fatalf("caller id accepted: %d %v", status, out)
-	}
-	if len(h.Hub.Residents()) != 0 {
-		t.Fatal("invalid create added a resident")
 	}
 }

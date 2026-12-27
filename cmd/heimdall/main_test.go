@@ -2,7 +2,7 @@ package main
 
 import (
 	"bufio"
-	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -96,81 +96,57 @@ func TestOwnerTokenEnvironment(t *testing.T) {
 	}
 }
 
-func TestCLIResidentSelection(t *testing.T) {
-	residents := []map[string]string{
-		{"id": "id-a", "name": "Same"},
-		{"id": "id-b", "name": "Same"},
-		{"id": "id-c", "name": "Unique"},
-		{"id": "id-d", "name": "retired"},
-	}
-	var method, path string
-	var body map[string]any
+// Protects the CLI's mapping: each command sends the request the owner API documents.
+func TestCLIRequests(t *testing.T) {
+	var got string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/state" {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"residents":     residents,
-				"residentNames": map[string]string{"retired": "Former", "id-d": "retired"},
-			})
-			return
-		}
-		method, path = r.Method, r.URL.Path
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		body, _ := io.ReadAll(r.Body)
+		got = strings.TrimSpace(r.Method + " " + r.URL.Path + " " + string(body))
 		_, _ = w.Write([]byte("{}"))
 	}))
 	defer srv.Close()
 	t.Setenv("HEIMDALL_OWNER_URL", srv.URL)
 	t.Setenv("HEIMDALL_OWNER_TOKEN", "test")
-	for _, tc := range []struct{ value, want, message string }{
-		{"retired", "", "removed"}, {"id-d", "id-d", ""},
-		{"id-a", "id-a", ""}, {"Unique", "id-c", ""}, {"Same", "", "id-a, id-b"}, {"missing", "", "Unique (id-c)"},
+	for args, want := range map[string]string{
+		"agent|add|Muse Bot|-handle|muse|-kind|gpt": `POST /api/agents {"handle":"muse","kind":"gpt","name":"Muse Bot"}`,
+		"agent|set|@muse|-wake|{\"type\":\"none\"}": `PATCH /api/agents/@muse {"wake":{"type":"none"}}`,
+		"agent|set|@muse|-description|":             `PATCH /api/agents/@muse {"description":""}`,
+		"agent|allow|@muse|@duet":                   `PATCH /api/agents/@muse {"contacts":{"@duet":"message"}}`,
+		"agent|allow|@muse|@duet|-assign":           `PATCH /api/agents/@muse {"contacts":{"@duet":"assign"}}`,
+		"agent|disallow|@muse|@duet":                `PATCH /api/agents/@muse {"contacts":{"@duet":""}}`,
+		"agent|token|@muse":                         `POST /api/agents/@muse/token`,
+		"agent|rm|@muse":                            `DELETE /api/agents/@muse`,
+		"send|@muse,@duet|hi|-type|question":        `POST /api/messages {"content":"hi","title":"","to":["@muse","@duet"],"type":"question"}`,
+		"assign|@muse|Review|-content|all of it":    `POST /api/messages {"content":"all of it","title":"Review","to":["@muse"],"type":"assignment"}`,
+		"assignment|T-1":                            `GET /api/assignments/T-1`,
+		"assignment|T-1|queued|-note|again":         `PATCH /api/assignments/T-1 {"note":"again","status":"queued"}`,
+		"reply|M-1|two|words":                       `POST /api/messages/M-1/reply {"content":"two words"}`,
+		"dismiss|M-1":                               `POST /api/messages/M-1/dismiss`,
+		"decide|A-1|approve":                        `POST /api/approvals/A-1/decide {"decision":"approve"}`,
+		"connect|approve|req|-agent|@muse":          `POST /api/connections/requests/req/approve {"agent":"@muse","name":""}`,
+		"connect|deny|req":                          `POST /api/connections/requests/req/deny`,
+		"connect|revoke|grant":                      `DELETE /api/connections/grant`,
 	} {
-		id, err := resolveResident(tc.value)
-		if id != tc.want || (tc.message == "" && err != nil) || (tc.message != "" && (err == nil || !strings.Contains(err.Error(), tc.message))) {
-			t.Fatalf("resolve %q: %q %v", tc.value, id, err)
+		if err := run(strings.Split(args, "|")); err != nil || got != want {
+			t.Errorf("%s:\n got %s\nwant %s (%v)", args, got, want, err)
 		}
 	}
-	for _, tc := range []struct {
-		args                []string
-		method, path, field string
-	}{
-		{[]string{"dispatch", "Unique", "Task"}, "POST", "/api/tasks", "to"},
-		{[]string{"resident", "wake", "Unique", "{\"type\":\"none\"}"}, "PATCH", "/api/residents/id-c", ""},
-		{[]string{"resident", "token", "Unique"}, "POST", "/api/residents/id-c/token", ""},
-		{[]string{"resident", "rm", "Unique"}, "DELETE", "/api/residents/id-c", ""},
-		{[]string{"connect", "approve", "request", "-resident", "Unique"}, "POST", "/api/connections/requests/request/approve", "resident"},
-		{[]string{"resident", "add", "Same"}, "POST", "/api/residents", "name"},
-	} {
-		body = nil
-		if err := run(tc.args); err != nil {
-			t.Fatalf("%v: %v", tc.args, err)
+	got = ""
+	// A script that still calls a removed command must fail, not print help and succeed.
+	for _, args := range []string{"dispatch|@muse|x", "resident|add|x", "agent|add|x|-wake|{", "agent|frob|x", "reply|M-1", "assign|@muse"} {
+		if err := run(strings.Split(args, "|")); err == nil || got != "" {
+			t.Errorf("%s: err %v, sent %q", args, err, got)
 		}
-		if method != tc.method || path != tc.path {
-			t.Fatalf("%v: %s %s", tc.args, method, path)
-		}
-		if tc.field != "" {
-			want := "id-c"
-			if tc.field == "name" {
-				want = "Same"
-				if _, ok := body["id"]; ok {
-					t.Fatal("CLI supplied a resident id")
-				}
-			}
-			if body[tc.field] != want {
-				t.Fatalf("%v: %+v", tc.args, body)
-			}
-		}
-	}
-	if err := run([]string{"resident", "add", "Same", "-id", "chosen"}); err == nil {
-		t.Fatal("CLI accepted caller id")
 	}
 }
 
-func TestCLIShowsResidentNamesInReferences(t *testing.T) {
-	state := map[string]any{"tasks": []any{map[string]any{"to": "old-id", "from": "new-id"}}}
-	addResidentNames(state, map[string]string{"old-id": "Old name", "new-id": "New name"})
-	task := state["tasks"].([]any)[0].(map[string]any)
-	if task["toName"] != "Old name" || task["fromName"] != "New name" || task["to"] != "old-id" {
-		t.Fatal(task)
+// Protects readability: IDs in the output keep their value and gain a name next to them.
+func TestCLIShowsNamesNextToIDs(t *testing.T) {
+	state := map[string]any{"messages": []any{map[string]any{"from": "id-a", "to": []any{"id-b", "owner"}}}}
+	addNames(state, map[string]string{"id-a": "Muse", "id-b": "Duet"})
+	m := state["messages"].([]any)[0].(map[string]any)
+	if m["fromName"] != "Muse" || m["toName"] != "Duet, owner" || m["from"] != "id-a" {
+		t.Fatal(m)
 	}
 }
 

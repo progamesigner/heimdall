@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -37,56 +38,49 @@ type PublicWake struct {
 	Command   string `json:"command,omitempty"`
 }
 
-type PublicResident struct {
-	ID         string          `json:"id"`
-	Name       string          `json:"name"`
-	Kind       string          `json:"kind"`
-	Active     bool            `json:"active"`
-	JoinedAt   time.Time       `json:"joinedAt"`
-	LastSeenAt *time.Time      `json:"lastSeenAt,omitempty"`
-	Wake       PublicWake      `json:"wake"`
-	LastWake   *hub.WakeResult `json:"lastWake,omitempty"`
-	Unacked    int             `json:"unacked"`
-	Subscribed bool            `json:"subscribed"`
+type PublicAgent struct {
+	hub.Agent
+	Wake       PublicWake `json:"wake"`
+	Unacked    int        `json:"unacked"`
+	Subscribed bool       `json:"subscribed"`
 }
 
-func (a *API) public(r hub.Resident) PublicResident {
-	return a.resident(r, a.Events.Subscribed(r.ID))
+func (a *API) public(ag hub.Agent) PublicAgent {
+	_, unacked, _ := a.Hub.Newest(ag.ID)
+	return publicAgent(ag, unacked, a.Events.Subscribed(ag.ID))
 }
 
-func (a *API) resident(r hub.Resident, subscribed bool) PublicResident {
-	w := PublicWake{Type: r.Wake.Type, URL: r.Wake.URL, RoutineID: r.Wake.RoutineID, Terminal: r.Wake.Terminal}
-	if len(r.Wake.Argv) > 0 {
-		w.Command = r.Wake.Argv[0]
+func publicAgent(ag hub.Agent, unacked int, subscribed bool) PublicAgent {
+	w := PublicWake{Type: ag.Wake.Type, URL: ag.Wake.URL, RoutineID: ag.Wake.RoutineID, Terminal: ag.Wake.Terminal}
+	if len(ag.Wake.Argv) > 0 {
+		w.Command = ag.Wake.Argv[0]
 	}
-	return PublicResident{ID: r.ID, Name: r.Name, Kind: r.Kind, Active: r.Active, JoinedAt: r.JoinedAt, LastSeenAt: r.LastSeenAt,
-		Wake: w, LastWake: r.LastWake, Unacked: a.Hub.Unacked(r.ID), Subscribed: subscribed}
+	ag.Wake = hub.Wake{}
+	return PublicAgent{Agent: ag, Wake: w, Unacked: unacked, Subscribed: subscribed}
 }
 
 type State struct {
 	hub.Snapshot
-	Residents []PublicResident `json:"residents"`
+	Agents []PublicAgent `json:"agents"`
+	// Raven's Rest still reads these names.
+	Residents     []PublicAgent     `json:"residents"`
+	ResidentNames map[string]string `json:"residentNames"`
 }
 
 // Snapshot is the owner's whole view, with pending OAuth connections among what needs them.
 func (a *API) Snapshot() State {
 	now := time.Now()
-	s := State{Snapshot: a.Hub.Snapshot(now)}
-	residents := a.Hub.Residents()
-	active := a.Events.Subscribers(now)
-	s.Residents = make([]PublicResident, len(residents))
-	for i, r := range residents {
-		s.Residents[i] = a.resident(r, active[r.ID])
+	s := State{Snapshot: a.Hub.Snapshot(now), Agents: []PublicAgent{}}
+	subscribed := a.Events.Subscribers(now)
+	for _, ag := range a.Hub.Agents() {
+		s.Agents = append(s.Agents, publicAgent(ag, s.Unacked[ag.ID], subscribed[ag.ID]))
 	}
+	s.Residents, s.ResidentNames = s.Agents, s.AgentNames
 	for _, p := range a.OAuth.Pending() {
 		text := fmt.Sprintf("%s wants to connect, returning to %s · code %s", p.ClientName, p.RedirectHost, p.Code)
 		s.NeedsYou = append(s.NeedsYou, hub.Need{Kind: "connect", ID: p.ID, From: p.ClientName, Text: text, At: p.Created})
 	}
-	hub.SortNeeds(s.NeedsYou)
-
-	if s.NeedsYou == nil {
-		s.NeedsYou = []hub.Need{}
-	}
+	slices.SortStableFunc(s.NeedsYou, func(a, b hub.Need) int { return a.At.Compare(b.At) })
 	return s
 }
 
@@ -136,42 +130,52 @@ func (a *API) Routes(mux *http.ServeMux) {
 		}
 		return 200, map[string]int64{"seq": a.Hub.Seq()}, nil
 	})
-	route("POST /api/residents", input(201, func(_ string, in hub.ResidentInput) (any, error) {
-		res, token, err := a.Hub.AddResident(in)
+	route("POST /api/agents", input(201, func(_ string, in hub.AgentInput) (any, error) {
+		ag, token, err := a.Hub.AddAgent(in)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"resident": a.public(res), "token": token}, nil
+		return map[string]any{"agent": a.public(ag), "token": token}, nil
 	}))
-	route("PATCH /api/residents/{id}", input(200, func(id string, in hub.ResidentPatch) (any, error) {
-		res, err := a.Hub.UpdateResident(id, in)
-		return a.public(res), err
+	route("PATCH /api/agents/{id}", input(200, func(id string, in hub.AgentInput) (any, error) {
+		ag, err := a.Hub.UpdateAgent(id, in)
+		if err != nil {
+			return nil, err
+		}
+		return a.public(ag), nil
 	}))
-	route("DELETE /api/residents/{id}", func(r *http.Request) (int, any, error) {
-		return 200, ok, a.Hub.RemoveResident(r.PathValue("id"))
+	route("DELETE /api/agents/{id}", func(r *http.Request) (int, any, error) {
+		return 200, ok, a.Hub.RemoveAgent(r.PathValue("id"))
 	})
-	route("POST /api/residents/{id}/token", func(r *http.Request) (int, any, error) {
+	route("POST /api/agents/{id}/token", func(r *http.Request) (int, any, error) {
 		t, err := a.Hub.RotateToken(r.PathValue("id"))
 		return 200, map[string]string{"token": t}, err
 	})
-	route("POST /api/residents/{id}/message", input(201, func(id string, in struct{ Text, TaskID string }) (any, error) {
-		return a.Hub.MessageResident(id, in.Text, in.TaskID)
+	route("POST /api/messages", input(201, func(_ string, in hub.SendInput) (any, error) {
+		return a.Hub.Send(hub.Owner, in)
 	}))
-	route("POST /api/tasks", input(201, func(_ string, in hub.DispatchInput) (any, error) {
-		return a.Hub.Dispatch(in)
+	route("POST /api/messages/{id}/reply", input(201, func(id string, in hub.ReplyInput) (any, error) {
+		in.MessageID = id
+		return a.Hub.Reply(hub.Owner, in)
 	}))
-	route("POST /api/tasks/{id}/status", input(200, func(id string, in struct{ Status, Note string }) (any, error) {
-		return a.Hub.OwnerSetTask(id, in.Status, in.Note)
-	}))
-	route("POST /api/questions/{id}/answer", input(200, func(id string, in struct{ Answer string }) (any, error) {
-		return a.Hub.AnswerQuestion(id, in.Answer)
+	dismiss := func(r *http.Request) (int, any, error) { return 200, ok, a.Hub.Dismiss(r.PathValue("id")) }
+	route("POST /api/messages/{id}/dismiss", dismiss)
+	route("GET /api/assignments/{id}", func(r *http.Request) (int, any, error) {
+		as, err := a.Hub.Assignment(hub.Owner, r.PathValue("id"))
+		return 200, as, err
+	})
+	route("PATCH /api/assignments/{id}", input(200, func(id string, in hub.AssignmentUpdate) (any, error) {
+		in.AssignmentID = id
+		return a.Hub.UpdateAssignment(hub.Owner, in)
 	}))
 	route("POST /api/approvals/{id}/decide", input(200, func(id string, in struct{ Decision string }) (any, error) {
 		return a.Hub.DecideApproval(id, in.Decision, time.Now())
 	}))
-	route("POST /api/notices/{id}/dismiss", func(r *http.Request) (int, any, error) {
-		return 200, ok, a.Hub.DismissNotice(r.PathValue("id"))
-	})
+	// Raven's Rest still calls these two.
+	route("POST /api/questions/{id}/answer", input(200, func(id string, in struct{ Answer string }) (any, error) {
+		return a.Hub.Reply(hub.Owner, hub.ReplyInput{MessageID: id, Content: in.Answer})
+	}))
+	route("POST /api/notices/{id}/dismiss", dismiss)
 	route("GET /api/connections", func(r *http.Request) (int, any, error) {
 		g, err := a.OAuth.Grants()
 		if g == nil {
@@ -179,8 +183,8 @@ func (a *API) Routes(mux *http.ServeMux) {
 		}
 		return 200, map[string]any{"pending": a.OAuth.Pending(), "grants": g}, err
 	})
-	route("POST /api/connections/requests/{id}/approve", input(200, func(id string, in struct{ Resident, Name string }) (any, error) {
-		return ok, a.OAuth.Approve(id, in.Resident, in.Name)
+	route("POST /api/connections/requests/{id}/approve", input(200, func(id string, in struct{ Agent, Name string }) (any, error) {
+		return ok, a.OAuth.Approve(id, in.Agent, in.Name)
 	}))
 	route("POST /api/connections/requests/{id}/deny", func(r *http.Request) (int, any, error) {
 		return 200, ok, a.OAuth.Deny(r.PathValue("id"))

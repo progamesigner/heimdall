@@ -27,8 +27,8 @@ func secret(t *testing.T) string {
 
 func TestEventsSubscribeDeliverRetryIsolateUnsubscribe(t *testing.T) {
 	h := start(t)
-	token := addResident(t, h, "dots", &hub.Wake{Type: "mcp_events"})
-	addResident(t, h, "grok", nil)
+	token := addAgent(t, h, "dots", &hub.Wake{Type: "mcp_events"})
+	addAgent(t, h, "grok", nil)
 	sec := secret(t)
 	var failures atomic.Int32
 	rx := newReceiver(t, func(g got) (int, any) {
@@ -68,16 +68,16 @@ func TestEventsSubscribeDeliverRetryIsolateUnsubscribe(t *testing.T) {
 		t.Fatal("refresh must keep the id and not re-verify")
 	}
 
-	task, _ := h.Hub.Dispatch(hub.DispatchInput{To: h.residentID("dots"), Title: "Check the board"})
-	_, _ = h.Hub.Dispatch(hub.DispatchInput{To: h.residentID("grok"), Title: "not for dots"})
+	task := h.assign("dots", "Check the board")
+	h.assign("grok", "not for dots")
 	h.Events.Settle()
 	var ev *got
 	for _, g := range rx.all() {
-		if d, ok := g.JSON["data"].(map[string]any); ok && d["taskId"] == task.ID {
+		if d, ok := g.JSON["data"].(map[string]any); ok && d["assignmentId"] == task {
 			ev = &g
 		}
 		if d, ok := g.JSON["data"].(map[string]any); ok && d["title"] == "not for dots" {
-			t.Fatal("another resident's event was delivered")
+			t.Fatal("another agent's event was delivered")
 		}
 	}
 	if ev == nil || ev.Header.Get("webhook-id") != ev.JSON["eventId"] || ev.Header.Get("x-mcp-subscription-id") != id {
@@ -97,7 +97,7 @@ func TestEventsSubscribeDeliverRetryIsolateUnsubscribe(t *testing.T) {
 	}
 	_ = probe.Body.Close()
 	before := len(h.Events.Deliveries())
-	_, _ = h.Hub.Dispatch(hub.DispatchInput{To: h.residentID("dots"), Title: "retry me"})
+	h.assign("dots", "retry me")
 	h.Events.Settle()
 	var statuses []int
 	for _, d := range h.Events.Deliveries()[before:] {
@@ -106,7 +106,7 @@ func TestEventsSubscribeDeliverRetryIsolateUnsubscribe(t *testing.T) {
 	if !reflect.DeepEqual(statuses, []int{503, 503, 200}) {
 		t.Fatal(statuses)
 	}
-	until(t, func() bool { r, _ := h.Hub.Resident(h.residentID("dots")); return r.LastWake != nil && r.LastWake.OK })
+	until(t, func() bool { r, _ := h.Hub.Agent(h.agentID("dots")); return r.LastWake != nil && r.LastWake.OK })
 
 	poll := h.rpc(token, "events/poll", map[string]any{"name": "inbox.message", "cursor": "0"}, "Mcp-Name", "inbox.message").Body["result"].(map[string]any)
 	if evs := poll["events"].([]any); len(evs) != 2 || evs[0].(map[string]any)["name"] != "inbox.message" {
@@ -115,7 +115,7 @@ func TestEventsSubscribeDeliverRetryIsolateUnsubscribe(t *testing.T) {
 
 	h.rpc(token, "events/unsubscribe", map[string]any{"name": "inbox.message", "delivery": map[string]any{"url": delivery["url"]}}, "Mcp-Name", "inbox.message")
 	n := rx.count()
-	_, _ = h.Hub.Dispatch(hub.DispatchInput{To: h.residentID("dots"), Title: "after unsubscribe"})
+	h.assign("dots", "after unsubscribe")
 	h.Events.Settle()
 	if rx.count() != n {
 		t.Fatal("delivered after unsubscribe")
@@ -124,7 +124,7 @@ func TestEventsSubscribeDeliverRetryIsolateUnsubscribe(t *testing.T) {
 
 func TestEventsRefuseBadChallengeAndPrivateCallbacks(t *testing.T) {
 	h := start(t)
-	token := addResident(t, h, "dots", nil)
+	token := addAgent(t, h, "dots", nil)
 	rx := newReceiver(t, func(got) (int, any) { return 200, map[string]any{"challenge": "wrong"} })
 	r := h.rpc(token, "events/subscribe", map[string]any{"name": "inbox.message", "delivery": map[string]any{"mode": "webhook", "url": rx.URL, "secret": secret(t)}})
 	e := r.Body["error"].(map[string]any)
@@ -133,7 +133,7 @@ func TestEventsRefuseBadChallengeAndPrivateCallbacks(t *testing.T) {
 	}
 
 	prod := start(t, func(c *server.Config) { c.AllowInsecure = false })
-	pt := addResident(t, prod, "dots", nil)
+	pt := addAgent(t, prod, "dots", nil)
 	for url, want := range map[string]string{"http://example.com/x": "https", "https://127.0.0.1/x": "public", "https://localhost/x": "public"} {
 		r := prod.rpc(pt, "events/subscribe", map[string]any{"name": "inbox.message", "delivery": map[string]any{"mode": "webhook", "url": url, "secret": secret(t)}})
 		if msg := r.Body["error"].(map[string]any)["message"].(string); !strings.Contains(msg, want) {
@@ -144,14 +144,14 @@ func TestEventsRefuseBadChallengeAndPrivateCallbacks(t *testing.T) {
 
 func TestExpiredSubscriptionsAreNotDelivered(t *testing.T) {
 	h := start(t)
-	token := addResident(t, h, "dots", nil)
+	token := addAgent(t, h, "dots", nil)
 	rx := newReceiver(t, challengeEcho)
 	h.rpc(token, "events/subscribe", map[string]any{"name": "inbox.message", "delivery": map[string]any{"mode": "webhook", "url": rx.URL, "secret": secret(t)}, "ttlMs": 60000})
 	db := h.DB()
 	if _, err := db.ExecContext(context.Background(), `UPDATE event_subs SET expires_ms = ?`, time.Now().Add(-time.Second).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	_, _ = h.Hub.Dispatch(hub.DispatchInput{To: h.residentID("dots"), Title: "x"})
+	h.assign("dots", "x")
 	h.Events.Settle()
 	if rx.count() != 1 {
 		t.Fatal("only the verification may arrive", rx.count())
@@ -160,7 +160,7 @@ func TestExpiredSubscriptionsAreNotDelivered(t *testing.T) {
 
 func TestGoneUnsubscribes(t *testing.T) {
 	h := start(t)
-	token := addResident(t, h, "dots", nil)
+	token := addAgent(t, h, "dots", nil)
 	rx := newReceiver(t, func(g got) (int, any) {
 		if g.JSON["type"] == "verification" {
 			return 200, map[string]any{"challenge": g.JSON["challenge"]}
@@ -168,9 +168,9 @@ func TestGoneUnsubscribes(t *testing.T) {
 		return http.StatusGone, map[string]any{}
 	})
 	h.rpc(token, "events/subscribe", map[string]any{"name": "inbox.message", "delivery": map[string]any{"mode": "webhook", "url": rx.URL, "secret": secret(t)}})
-	_, _ = h.Hub.Dispatch(hub.DispatchInput{To: h.residentID("dots"), Title: "x"})
+	h.assign("dots", "x")
 	h.Events.Settle()
-	if h.Events.Subscribed(h.residentID("dots")) {
+	if h.Events.Subscribed(h.agentID("dots")) {
 		t.Fatal("410 must end the subscription")
 	}
 	if rx.count() != 2 {

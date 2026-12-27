@@ -2,19 +2,28 @@ package hub_test
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
-
-	"github.com/google/uuid"
 
 	"github.com/progamesigner/heimdall/internal/hub"
 	"github.com/progamesigner/heimdall/internal/store"
 )
 
-func open(t *testing.T, path string) *hub.Hub {
+type fixture struct {
+	*hub.Hub
+	t     *testing.T
+	store *store.Store
+	path  string
+}
+
+func open(t *testing.T, path string) *fixture {
 	t.Helper()
 	st, err := store.Open(context.Background(), path)
 	if err != nil {
@@ -25,557 +34,763 @@ func open(t *testing.T, path string) *hub.Hub {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return h
+	return &fixture{Hub: h, t: t, store: st, path: path}
 }
 
-func newHub(t *testing.T) *hub.Hub { return open(t, filepath.Join(t.TempDir(), "heimdall.db")) }
+func newHub(t *testing.T) *fixture { return open(t, filepath.Join(t.TempDir(), "heimdall.db")) }
 
-func code(err error) string {
-	if err == nil {
-		return "ok"
-	}
-	if e, ok := err.(*hub.Error); ok {
-		return e.Code
-	}
-	return err.Error()
+func (f *fixture) restart() *fixture {
+	f.t.Helper()
+	_ = f.store.Close()
+	return open(f.t, f.path)
 }
 
-func add(t *testing.T, h *hub.Hub, name string) string {
-	t.Helper()
-	r, token, err := h.AddResident(hub.ResidentInput{Name: name})
+// add creates an agent whose handle is its name.
+func (f *fixture) add(name string) string {
+	f.t.Helper()
+	a, _, err := f.AddAgent(hub.AgentInput{Name: &name})
 	if err != nil {
-		t.Fatal(err)
+		f.t.Fatal(err)
 	}
-	_ = r
-	return token
+	return a.ID
 }
 
-func ptr(s string) *string { return &s }
+func (f *fixture) allow(from, to, level string) {
+	f.t.Helper()
+	if _, err := f.UpdateAgent(from, hub.AgentInput{Contacts: map[string]string{to: level}}); err != nil {
+		f.t.Fatal(err)
+	}
+}
 
-func TestRemoveLiveResidentGuardsGeneration(t *testing.T) {
-	h := newHub(t)
-	original, _, err := h.AddResident(hub.ResidentInput{Name: "app"})
+func (f *fixture) send(from string, in hub.SendInput) hub.Receipt {
+	f.t.Helper()
+	r, err := f.Send(from, in)
 	if err != nil {
-		t.Fatal(err)
+		f.t.Fatal(err)
 	}
-	if _, err := h.UpdateResident(original.ID, hub.ResidentPatch{Name: ptr("renamed")}); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.RemoveLiveResident(original); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := h.Resident(original.ID); !hub.IsCode(err, "not_found") {
-		t.Fatalf("resident remains after removal: %v", err)
-	}
-	replacement, _, err := h.AddResident(hub.ResidentInput{Name: "app"})
+	return r
+}
+
+func (f *fixture) assign(from, to string) string {
+	f.t.Helper()
+	return f.send(from, hub.SendInput{To: []string{to}, Type: "assignment", Title: "Review", IdempotencyKey: from + to}).ID
+}
+
+func (f *fixture) items(id string) []hub.Item {
+	f.t.Helper()
+	page, err := f.Inbox(id, new(int64), 100)
 	if err != nil {
-		t.Fatal(err)
+		f.t.Fatal(err)
 	}
-	if err := h.RemoveLiveResident(original); !hub.IsCode(err, "not_found") {
-		t.Fatalf("remove stale generation: %v", err)
-	}
-	if got, err := h.Resident(replacement.ID); err != nil || got.Name != replacement.Name {
-		t.Fatalf("replacement changed: %+v, %v", got, err)
-	}
+	return page.Items
 }
 
-func TestDispatchLandsInInboxAndAckMarksReceived(t *testing.T) {
-	h := newHub(t)
-	r, _, err := h.AddResident(hub.ResidentInput{Name: "Grok", Kind: "grok_bot"})
-	if err != nil || uuid.Validate(r.ID) != nil {
-		t.Fatalf("resident %+v %v", r, err)
+func (f *fixture) last(id string) hub.Item {
+	f.t.Helper()
+	items := f.items(id)
+	if len(items) == 0 {
+		f.t.Fatal("empty inbox")
 	}
-	task, err := h.Dispatch(hub.DispatchInput{To: r.ID, Title: "Summarize inbox", Body: "last 2 hours"})
-	if err != nil || task.ID != "T-1" {
-		t.Fatalf("task %+v %v", task, err)
-	}
-	items := h.Inbox(r.ID, 0, 100)
-	if len(items) != 1 || items[0].Kind != "task" || h.Unacked(r.ID) != 1 {
-		t.Fatalf("inbox %+v", items)
-	}
-	if n, _ := h.Ack(r.ID, []int64{items[0].Seq, 9999}); n != 1 {
-		t.Fatalf("acked %d, unknown seqs must be ignored", n)
-	}
-	if h.Unacked(r.ID) != 0 {
-		t.Fatal("still unacked")
-	}
-	if n, _ := h.Ack(r.ID, []int64{items[0].Seq}); n != 0 {
-		t.Fatal("acking twice must record nothing")
-	}
+	return items[len(items)-1]
 }
 
-func TestResidentsUpdateOnlyTheirOwnOpenTasks(t *testing.T) {
-	h := newHub(t)
-	idA := residentID(t, h, add(t, h, "a"))
-	idB := residentID(t, h, add(t, h, "b"))
-	task, _ := h.Dispatch(hub.DispatchInput{To: idA, Title: "x"})
-	if c := code2(h.UpdateTask(idB, hub.TaskUpdate{TaskID: task.ID, Status: "running"})); c != "forbidden" {
-		t.Fatal(c)
-	}
-	if c := code2(h.UpdateTask(idA, hub.TaskUpdate{TaskID: task.ID, Status: "queued"})); c != "invalid" {
-		t.Fatal(c)
-	}
-	if _, err := h.UpdateTask(idA, hub.TaskUpdate{TaskID: task.ID, Status: "completed", Result: ptr("done")}); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := h.Task(task.ID); *got.Result != "done" {
-		t.Fatal(got)
-	}
-	if c := code2(h.UpdateTask(idA, hub.TaskUpdate{TaskID: task.ID, Status: "running"})); c != "conflict" {
-		t.Fatal(c)
-	}
-}
-
-func code2[T any](_ T, err error) string { return code(err) }
-
-func TestOwnerReopensOnlyFinishedTasks(t *testing.T) {
-	h := newHub(t)
-	idA := residentID(t, h, add(t, h, "a"))
-	task, _ := h.Dispatch(hub.DispatchInput{To: idA, Title: "x"})
-	if c := code2(h.OwnerSetTask(task.ID, "queued", "")); c != "conflict" {
-		t.Fatal(c)
-	}
-	_, _ = h.UpdateTask(idA, hub.TaskUpdate{TaskID: task.ID, Status: "failed", Note: ptr("no access")})
-	needs := h.NeedsYou(time.Now())
-	if len(needs) != 1 || needs[0].Kind != "task.failed" {
-		t.Fatalf("needs %+v", needs)
-	}
-	if _, err := h.OwnerSetTask(task.ID, "queued", "try again with access"); err != nil {
-		t.Fatal(err)
-	}
-	items := h.Inbox(idA, 0, 100)
-	if last := items[len(items)-1]; last.Kind != "task_update" {
-		t.Fatalf("reopen must be news for the resident: %+v", last)
-	}
-}
-
-func TestOwnerCancelsFailedTask(t *testing.T) {
-	h := newHub(t)
-	idA := residentID(t, h, add(t, h, "a"))
-	task, _ := h.Dispatch(hub.DispatchInput{To: idA, Title: "x"})
-	_, _ = h.UpdateTask(idA, hub.TaskUpdate{TaskID: task.ID, Status: "failed", Note: ptr("no access")})
-	if _, err := h.OwnerSetTask(task.ID, "cancelled", ""); err != nil {
-		t.Fatal(err)
-	}
-	if needs := h.NeedsYou(time.Now()); len(needs) != 0 {
-		t.Fatalf("a cancelled task must leave needs-you: %+v", needs)
-	}
-	done, _ := h.Dispatch(hub.DispatchInput{To: idA, Title: "y"})
-	_, _ = h.UpdateTask(idA, hub.TaskUpdate{TaskID: done.ID, Status: "completed", Result: ptr("ok")})
-	for _, s := range []string{"cancelled", "completed"} {
-		if c := code2(h.OwnerSetTask(done.ID, s, "")); c != "conflict" {
-			t.Fatalf("%s on completed: %s", s, c)
-		}
-	}
-}
-
-func TestQuestionsWithOptionsAcceptOnlyAnOption(t *testing.T) {
-	h := newHub(t)
-	idA := residentID(t, h, add(t, h, "a"))
-	q, _, err := h.AskOwner(idA, hub.AskInput{Text: "Send now?", Options: []string{"yes", "no"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n := h.NeedsYou(time.Now()); n[0].Kind != "question" {
-		t.Fatal(n)
-	}
-	if c := code2(h.AnswerQuestion(q.ID, "maybe")); c != "invalid" {
-		t.Fatal(c)
-	}
-	if _, err := h.AnswerQuestion(q.ID, "yes"); err != nil {
-		t.Fatal(err)
-	}
-	if c := code2(h.AnswerQuestion(q.ID, "no")); c != "conflict" {
-		t.Fatal(c)
-	}
-	items := h.Inbox(idA, 0, 100)
-	if last := items[len(items)-1]; last.Kind != "answer" || last.Text != "yes" {
-		t.Fatalf("%+v", last)
-	}
-	if len(h.NeedsYou(time.Now())) != 0 {
-		t.Fatal("answered question still needs the owner")
-	}
-	if _, _, err := h.AskOwner(idA, hub.AskInput{Text: "x", Options: []string{"only one"}}); code(err) != "invalid" {
-		t.Fatal(err)
-	}
-}
-
-func TestApprovalsExpireAndAreDecidedOnce(t *testing.T) {
-	h := newHub(t)
-	idA := residentID(t, h, add(t, h, "a"))
-	a, _, _ := h.RequestApproval(idA, hub.ApprovalInput{Action: "send email to client", TTLMinutes: 5})
-	if len(h.NeedsYou(time.Now())) != 1 {
-		t.Fatal("approval missing")
-	}
-	later := time.Now().Add(6 * time.Minute)
-	if len(h.NeedsYou(later)) != 0 {
-		t.Fatal("expired approvals must leave the list")
-	}
-	if c := code2(h.DecideApproval(a.ID, "approve", later)); c != "expired" {
-		t.Fatal(c)
-	}
-	if _, err := h.DecideApproval(a.ID, "deny", time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if c := code2(h.DecideApproval(a.ID, "approve", time.Now())); c != "conflict" {
-		t.Fatal(c)
-	}
-	items := h.Inbox(idA, 0, 100)
-	if items[len(items)-1].Text != "deny" {
-		t.Fatal(items)
-	}
-}
-
-func TestIdempotencyKeyReplaysTheFirstWrite(t *testing.T) {
-	h := newHub(t)
-	idA := residentID(t, h, add(t, h, "a"))
-	first, replayed, _ := h.PostNotice(idA, hub.NoticeInput{Title: "New invoice", IdempotencyKey: "inv-42"})
-	if replayed {
-		t.Fatal("first write is not a replay")
-	}
-	again, replayed, _ := h.PostNotice(idA, hub.NoticeInput{Title: "New invoice (retry)", IdempotencyKey: "inv-42"})
-	if !replayed || again.ID != first.ID || len(h.Snapshot(time.Now()).Notices) != 1 {
-		t.Fatalf("%+v %v", again, replayed)
-	}
-	idB := residentID(t, h, add(t, h, "b"))
-	if _, replayed, _ := h.PostNotice(idB, hub.NoticeInput{Title: "x", IdempotencyKey: "inv-42"}); replayed {
-		t.Fatal("keys are per resident")
-	}
-}
-
-func TestTokensRotateAndRevoke(t *testing.T) {
-	h := newHub(t)
-	token := add(t, h, "a")
-	idA := residentID(t, h, token)
-	if r, ok := h.Authenticate(token); !ok || r.ID != idA {
-		t.Fatal("token must authenticate")
-	}
-	if _, ok := h.Authenticate("hr_wrong"); ok {
-		t.Fatal("wrong token authenticated")
-	}
-	next, _ := h.RotateToken(idA)
-	if _, ok := h.Authenticate(token); ok {
-		t.Fatal("old token still works after rotation")
-	}
-	if _, ok := h.Authenticate(next); !ok {
-		t.Fatal("new token does not work")
-	}
-	_ = h.RemoveResident(idA)
-	if _, ok := h.Authenticate(next); ok {
-		t.Fatal("removed resident still authenticates")
-	}
-	if c := code2(h.Dispatch(hub.DispatchInput{To: idA, Title: "x"})); c != "not_found" {
-		t.Fatal(c)
-	}
-}
-
-func TestValidation(t *testing.T) {
-	h := newHub(t)
-	cases := map[string]error{
-		"empty name":   second(h.AddResident(hub.ResidentInput{Name: ""})),
-		"unknown wake": second(h.AddResident(hub.ResidentInput{Name: "x", Wake: &hub.Wake{Type: "pigeon"}})),
-		"ftp webhook":  second(h.AddResident(hub.ResidentInput{Name: "x", Wake: &hub.Wake{Type: "webhook", URL: "ftp://x"}})),
-	}
-	for name, err := range cases {
-		if code(err) != "invalid" {
-			t.Errorf("%s: %v", name, err)
-		}
-	}
-	idX := residentID(t, h, add(t, h, "x"))
-	if err := second(h.AddResident(hub.ResidentInput{Name: "x"})); err != nil {
-		t.Fatal(err)
-	}
-	long := make([]byte, 201)
-	for i := range long {
-		long[i] = 'a'
-	}
-	if c := code2(h.Dispatch(hub.DispatchInput{To: idX, Title: string(long)})); c != "invalid" {
-		t.Fatal(c)
-	}
-	if c := code2(h.Dispatch(hub.DispatchInput{To: idX, Title: "ok", ParentID: "T-99"})); c != "not_found" {
-		t.Fatal(c)
-	}
-}
-
-func second(_ hub.Resident, _ string, err error) error { return err }
-
-func TestStateSurvivesRestart(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "heimdall.db")
-	st, _ := store.Open(context.Background(), path)
-	h, _ := hub.New(context.Background(), st, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	resident, token, _ := h.AddResident(hub.ResidentInput{Name: "a"})
-	_, _ = h.Dispatch(hub.DispatchInput{To: resident.ID, Title: "one"})
-	q, _, _ := h.AskOwner(resident.ID, hub.AskInput{Text: "ok?"})
-	_ = st.Close()
-
-	again := open(t, path)
-	if r, ok := again.Authenticate(token); !ok || r.ID != resident.ID {
-		t.Fatal("token lost on restart")
-	}
-	if task, _ := again.Task("T-1"); task.Title != "one" {
-		t.Fatal(task)
-	}
-	if got, ok := again.Question(q.ID); !ok || got.Text != "ok?" {
-		t.Fatal(got)
-	}
-	if task, _ := again.Dispatch(hub.DispatchInput{To: resident.ID, Title: "two"}); task.ID != "T-2" {
-		t.Fatalf("ids must keep counting: %s", task.ID)
-	}
-}
-
-func TestNeedsYouKeepsLogOrderWithinTheSameMillisecond(t *testing.T) {
-	h := newHub(t)
-	idA := residentID(t, h, add(t, h, "a"))
-	_, _, _ = h.AskOwner(idA, hub.AskInput{Text: "q"})
-	_, _, _ = h.RequestApproval(idA, hub.ApprovalInput{Action: "a"})
-	_, _, _ = h.PostNotice(idA, hub.NoticeInput{Title: "n"})
-	var kinds []string
-	for _, n := range h.NeedsYou(time.Now()) {
+func (f *fixture) needs() (kinds []string) {
+	for _, n := range f.Snapshot(time.Now()).NeedsYou {
 		kinds = append(kinds, n.Kind)
 	}
-	if len(kinds) != 3 || kinds[0] != "question" || kinds[1] != "approval" || kinds[2] != "notice" {
-		t.Fatal(kinds)
-	}
+	return kinds
 }
 
-func TestIdempotencyKeysArePerOperationAfterRestart(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "heimdall.db")
-	h := open(t, path)
-	idA := residentID(t, h, add(t, h, "a"))
-	for pass := 0; pass < 2; pass++ {
-		q, qr, qe := h.AskOwner(idA, hub.AskInput{Text: "question", IdempotencyKey: "same"})
-		a, ar, ae := h.RequestApproval(idA, hub.ApprovalInput{Action: "action", IdempotencyKey: "same"})
-		n, nr, ne := h.PostNotice(idA, hub.NoticeInput{Title: "notice", IdempotencyKey: "same"})
-		m, mr, me := h.MessageOwner(idA, hub.MessageInput{Text: "message", IdempotencyKey: "same"})
-		if qe != nil || ae != nil || ne != nil || me != nil {
-			t.Fatalf("errors: %v %v %v %v", qe, ae, ne, me)
-		}
-		if q.ID != "Q-1" || a.ID != "A-1" || n.ID != "N-1" || m.ID != "M-1" {
-			t.Fatalf("IDs: %s %s %s %s", q.ID, a.ID, n.ID, m.ID)
-		}
-		want := pass > 0
-		if qr != want || ar != want || nr != want || mr != want {
-			t.Fatalf("replayed: %v %v %v %v", qr, ar, nr, mr)
-		}
-		h = open(t, path)
-	}
-}
-
-func TestQuestionAndApprovalTaskAccessMatchesTaskFor(t *testing.T) {
-	h := newHub(t)
-	idAlice := residentID(t, h, add(t, h, "alice"))
-	idBob := residentID(t, h, add(t, h, "bob"))
-	task, err := h.Dispatch(hub.DispatchInput{To: idAlice, Title: "private"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, actor := range []string{idAlice, idBob, hub.Owner} {
-		for _, id := range []string{task.ID, "T-99", ""} {
-			want := "ok"
-			if id != "" {
-				want = code2(h.TaskFor(actor, id))
-			}
-			_, _, err := h.AskOwner(actor, hub.AskInput{Text: "question", TaskID: id})
-			if code(err) != want {
-				t.Errorf("question actor=%s task=%s: %v, want %s", actor, id, err, want)
-			}
-			_, _, err = h.RequestApproval(actor, hub.ApprovalInput{Action: "action", TaskID: id})
-			if code(err) != want {
-				t.Errorf("approval actor=%s task=%s: %v, want %s", actor, id, err, want)
-			}
-		}
-	}
-}
-
-func TestListenerHidesUnreadableTaskReferences(t *testing.T) {
-	h := newHub(t)
-	idAlice := residentID(t, h, add(t, h, "alice"))
-	idBob := residentID(t, h, add(t, h, "bob"))
-	task, err := h.Dispatch(hub.DispatchInput{To: idAlice, Title: "private"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var item *hub.Item
-	h.On(func(n hub.Note) {
-		if n.Recipient == idBob {
-			item = n.Item
-		}
-	})
-	if _, err := h.MessageResident(idBob, "hello", task.ID); err != nil {
-		t.Fatal(err)
-	}
-	if item == nil || item.Task != nil || item.TaskID != "" {
-		t.Fatalf("listener item: %+v", item)
-	}
-}
-
-func residentID(t *testing.T, h *hub.Hub, token string) string {
+// expect fails unless err is a refusal with that code ("" for success).
+func expect(t *testing.T, what string, err error, code string) {
 	t.Helper()
-	r, ok := h.Authenticate(token)
-	if !ok {
-		t.Fatal("resident did not authenticate")
-	}
-	return r.ID
-}
-
-func TestResidentIDsAreGeneratedAndNeverReused(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "heimdall.db")
-	h := open(t, path)
-	if _, _, err := h.AddResident(hub.ResidentInput{ID: "chosen", Name: "Same"}); !hub.IsCode(err, "invalid") {
-		t.Fatalf("caller ID accepted: %v", err)
-	}
-	first, _, err := h.AddResident(hub.ResidentInput{Name: "Same"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := h.RemoveResident(first.ID); err != nil {
-		t.Fatal(err)
-	}
-	h = open(t, path)
-	next, _, err := h.AddResident(hub.ResidentInput{Name: "Same"})
-	if err != nil || next.ID == first.ID || uuid.Validate(next.ID) != nil {
-		t.Fatalf("replacement: %+v %v", next, err)
+	if (code == "" && err != nil) || (code != "" && !hub.IsCode(err, code)) {
+		t.Errorf("%s: got %v, want %q", what, err, code)
 	}
 }
 
-func TestSameNameResidentDoesNotInheritHistory(t *testing.T) {
+func text(to, content string) hub.SendInput { return hub.SendInput{To: []string{to}, Content: content} }
+
+// ---- who can reach whom ----
+
+// Protects isolation: contacts are directed, granted by the owner, and nobody else is discoverable.
+func TestAgentsReachOnlyTheirContacts(t *testing.T) {
 	h := newHub(t)
-	old, _, err := h.AddResident(hub.ResidentInput{Name: "Same"})
-	if err != nil {
-		t.Fatal(err)
+	a, b, c := h.add("a"), h.add("b"), h.add("c")
+	h.allow(a, b, hub.CanMessage)
+
+	_, forbidden := h.Send(a, text("@c", "hi"))
+	_, unknown := h.Send(a, text("@x", "hi"))
+	expect(t, "not a contact", forbidden, "not_found")
+	if strings.ReplaceAll(forbidden.Error(), "@c", "@x") != unknown.Error() {
+		t.Errorf("refusals reveal which agents exist: %q, %q", forbidden, unknown)
 	}
-	task, err := h.Dispatch(hub.DispatchInput{To: old.ID, Title: "old task"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = h.MessageResident(old.ID, "old message", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := h.Ack(old.ID, []int64{h.Inbox(old.ID, 0, 100)[1].Seq}); err != nil {
-		t.Fatal(err)
-	}
-	question, _, err := h.AskOwner(old.ID, hub.AskInput{Text: "old question", IdempotencyKey: "same"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	approval, _, err := h.RequestApproval(old.ID, hub.ApprovalInput{Action: "old action", IdempotencyKey: "same"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := h.DecideApproval(approval.ID, "approve", time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	pending, _, err := h.RequestApproval(old.ID, hub.ApprovalInput{Action: "pending action"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldNotice, _, err := h.PostNotice(old.ID, hub.NoticeInput{Title: "old notice", IdempotencyKey: "same"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldMessage, _, err := h.MessageOwner(old.ID, hub.MessageInput{Text: "old message", IdempotencyKey: "same"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := h.RemoveResident(old.ID); err != nil {
-		t.Fatal(err)
-	}
-	next, _, err := h.AddResident(hub.ResidentInput{Name: "Same"})
-	if err != nil || next.ID == old.ID {
-		t.Fatalf("replacement: %+v %v", next, err)
-	}
-	if _, err := h.DecideApproval(pending.ID, "approve", time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := h.AnswerQuestion(question.ID, "old answer"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := h.OwnerSetTask(task.ID, "cancelled", ""); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := h.MessageResident(old.ID, "stale edit", ""); !hub.IsCode(err, "not_found") {
-		t.Fatalf("stale edit: %v", err)
-	}
-	if _, err := h.Dispatch(hub.DispatchInput{To: old.ID, Title: "stale dispatch"}); !hub.IsCode(err, "not_found") {
-		t.Fatalf("stale dispatch: %v", err)
-	}
-	if items, n, err := h.InboxFor(next, 0, 100); err != nil || len(items) != 0 || n != 0 {
-		t.Fatalf("inherited inbox: %+v %d %v", items, n, err)
-	}
-	if tasks, n, err := h.StatusFor(next); err != nil || len(tasks) != 0 || n != 0 {
-		t.Fatalf("inherited tasks: %+v %d %v", tasks, n, err)
-	}
-	if _, err := h.TaskFor(next.ID, task.ID, next); !hub.IsCode(err, "not_found") {
-		t.Fatalf("old task access: %v", err)
-	}
-	fresh, replayed, err := h.RequestApproval(next.ID, hub.ApprovalInput{Action: "new action", IdempotencyKey: "same"}, next)
-	if err != nil || replayed || fresh.ID == approval.ID || fresh.Decision != "" {
-		t.Fatalf("old approval replay: %+v %v %v", fresh, replayed, err)
-	}
-	q, replayed, err := h.AskOwner(next.ID, hub.AskInput{Text: "new question", IdempotencyKey: "same"}, next)
-	if err != nil || replayed || q.ID == question.ID {
-		t.Fatalf("old question replay: %+v %v %v", q, replayed, err)
-	}
-	notice, replayed, err := h.PostNotice(next.ID, hub.NoticeInput{Title: "new notice", IdempotencyKey: "same"}, next)
-	if err != nil || replayed || notice.ID == oldNotice.ID {
-		t.Fatalf("old notice replay: %+v %v %v", notice, replayed, err)
-	}
-	msg, replayed, err := h.MessageOwner(next.ID, hub.MessageInput{Text: "new message", IdempotencyKey: "same"}, next)
-	if err != nil || replayed || msg.ID == oldMessage.ID {
-		t.Fatalf("old message replay: %+v %v %v", msg, replayed, err)
-	}
-	oldSeq := h.Inbox(old.ID, 0, 100)[0].Seq
-	if _, err := h.MessageResident(next.ID, "new message", ""); err != nil {
-		t.Fatal(err)
-	}
-	if n, err := h.Ack(next.ID, []int64{oldSeq}, next); err != nil || n != 0 || h.Unacked(next.ID) != 1 {
-		t.Fatalf("old ack reached replacement: %d %v", n, err)
+	_, err := h.Send(a, text(c, "hi"))
+	expect(t, "guessed ID", err, "not_found")
+	_, err = h.Send(b, text("@a", "hi"))
+	expect(t, "contacts are one-way", err, "not_found")
+	_, err = h.Send(a, hub.SendInput{To: []string{"@b"}, Type: "assignment", Title: "x", IdempotencyKey: "k"})
+	expect(t, "message contact cannot assign", err, "forbidden")
+	_, err = h.Send(a, hub.SendInput{To: []string{"@owner"}, Type: "assignment", Title: "x", IdempotencyKey: "k"})
+	expect(t, "owner takes no assignments", err, "forbidden")
+	_, err = h.Send(a, text("@a", "hi"))
+	expect(t, "self", err, "invalid")
+	for _, to := range []string{"@b", "b", b, "@owner"} {
+		_, err = h.Send(a, text(to, "hi"))
+		expect(t, to, err, "")
 	}
 
+	peers, err := h.Peers(a)
+	if err != nil || len(peers) != 2 || peers[0].Handle != "@owner" || peers[1].ID != b || peers[1].CanAssign {
+		t.Fatalf("peers %+v %v", peers, err)
+	}
+	h.allow(a, "@b", hub.CanAssign)
+	if peers, _ = h.Peers(a); !peers[1].CanAssign {
+		t.Fatal("assign level not visible")
+	}
+	h.allow(a, b, "")
+	if peers, _ = h.Peers(a); len(peers) != 1 {
+		t.Fatalf("withdrawn contact still listed: %+v", peers)
+	}
+	_, err = h.Send(a, text("@b", "hi"))
+	expect(t, "withdrawn contact", err, "not_found")
 }
 
+// Protects against partial delivery, and against recipients learning about each other.
+func TestSendReachesAllRecipientsOrNone(t *testing.T) {
+	h := newHub(t)
+	a, b, c := h.add("a"), h.add("b"), h.add("c")
+	h.allow(a, b, hub.CanMessage)
+	seq := h.Seq()
+	_, err := h.Send(a, hub.SendInput{To: []string{"@b", "@c"}, Content: "hi"})
+	expect(t, "one recipient refused", err, "not_found")
+	if h.Seq() != seq || len(h.items(b)) != 0 {
+		t.Fatal("a refused send was partly delivered")
+	}
+	h.allow(a, c, hub.CanMessage)
+	h.send(a, hub.SendInput{To: []string{"@b", "@c", b}, Type: "question", Content: "ready?"})
+	if n := len(h.items(b)); n != 1 {
+		t.Fatalf("a repeated recipient got %d copies", n)
+	}
+	item := h.last(b)
+	if strings.Contains(fmt.Sprintf("%+v", item), c) {
+		t.Fatalf("item names another recipient: %+v", item)
+	}
+	if _, err := h.Ack(b, []int64{item.Seq}); err != nil {
+		t.Fatal(err)
+	}
+	if page, _ := h.Inbox(c, nil, 10); page.Unacked != 1 {
+		t.Fatal("one recipient's ack counted for another")
+	}
+	if _, err := h.Reply(b, hub.ReplyInput{MessageID: item.MessageID, Content: "yes"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.items(c)) != 1 || h.last(a).Content != "yes" || h.last(a).FromHandle != "@b" {
+		t.Fatal("reply did not go to the sender alone")
+	}
+	if _, err := h.Reply(c, hub.ReplyInput{MessageID: item.MessageID, Content: "no"}); err != nil {
+		t.Fatalf("each recipient answers once: %v", err)
+	}
+}
+
+// Protects the assignment relationship: it opens a channel about that work and nothing else.
+func TestSharedAssignmentLetsItsAssigneeWriteBack(t *testing.T) {
+	h := newHub(t)
+	a, b, c := h.add("a"), h.add("b"), h.add("c")
+	h.allow(a, b, hub.CanAssign)
+	id := h.assign(a, b)
+	_, err := h.Send(b, hub.SendInput{To: []string{"@a"}, Type: "question", Content: "which one?", AssignmentID: id})
+	expect(t, "about the assignment", err, "")
+	if got := h.last(a); got.Assignment == nil || got.Assignment.ID != id {
+		t.Fatalf("question lost its assignment: %+v", got)
+	}
+	_, err = h.Send(b, text("@a", "unrelated"))
+	expect(t, "without the assignment", err, "not_found")
+	_, err = h.Send(b, hub.SendInput{To: []string{"@a"}, Type: "assignment", Title: "x", AssignmentID: id, IdempotencyKey: "k"})
+	expect(t, "assigning back", err, "not_found")
+	_, err = h.Send(c, hub.SendInput{To: []string{"@owner"}, Content: "x", AssignmentID: id})
+	expect(t, "someone else's assignment", err, "not_found")
+	// The owner may mention an assignment to an agent that cannot read it.
+	h.send(hub.Owner, hub.SendInput{To: []string{c}, Content: "x", AssignmentID: id})
+	if got := h.last(c); got.Assignment != nil || got.AssignmentID != "" {
+		t.Fatalf("leaked an assignment: %+v", got)
+	}
+}
+
+// ---- replies ----
+
+// Protects reply targeting: only a recipient may reply, and never in place of an approval.
+func TestReplyRules(t *testing.T) {
+	h := newHub(t)
+	a, b, c := h.add("a"), h.add("b"), h.add("c")
+	h.allow(a, b, hub.CanMessage)
+	reply := func(actor, id, content string) error {
+		_, err := h.Reply(actor, hub.ReplyInput{MessageID: id, Content: content})
+		return err
+	}
+	msg := h.send(a, text("@b", "hello")).ID
+	expect(t, "bystander", reply(c, msg, "x"), "not_found")
+	expect(t, "sender to itself", reply(a, msg, "x"), "not_found")
+	expect(t, "empty", reply(b, msg, " "), "invalid")
+	expect(t, "recipient", reply(b, msg, "hi"), "")
+	if got := h.last(a); got.Kind != "reply" || got.ReplyTo != msg || got.InReplyTo != "hello" {
+		t.Fatalf("reply lacks its context: %+v", got)
+	}
+	expect(t, "reply to a reply", reply(a, h.last(a).MessageID, "again"), "")
+
+	notice := h.send(a, hub.SendInput{To: []string{"@b"}, Type: "notice", Title: "fyi"}).ID
+	expect(t, "notices end the exchange", reply(b, notice, "thanks"), "invalid")
+
+	q := h.send(a, hub.SendInput{To: []string{"@b"}, Type: "question", Content: "send?", Options: []string{"yes", "no"}}).ID
+	expect(t, "not an option", reply(b, q, "maybe"), "invalid")
+	expect(t, "an option", reply(b, q, "yes"), "")
+	expect(t, "answering twice", reply(b, q, "no"), "conflict")
+
+	ap, err := h.RequestApproval(a, hub.ApprovalInput{Action: "send"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "replying to an approval", reply(hub.Owner, ap.ID, "approve"), "not_found")
+	if got := h.Snapshot(time.Now()).Approvals[0]; got.Decision != "" {
+		t.Fatalf("a reply decided an approval: %+v", got)
+	}
+
+	if err := h.RemoveAgent(a); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "sender removed", reply(b, msg, "late"), "not_found")
+}
+
+// Protects the owner's list: questions leave it when answered, notices and answers when dismissed.
+func TestWhatNeedsTheOwner(t *testing.T) {
+	h := newHub(t)
+	a := h.add("a")
+	q := h.send(a, hub.SendInput{To: []string{"@owner"}, Type: "question", Content: "ok?"}).ID
+	if _, err := h.RequestApproval(a, hub.ApprovalInput{Action: "pay"}); err != nil {
+		t.Fatal(err)
+	}
+	n := h.send(a, hub.SendInput{To: []string{"@owner"}, Type: "notice", Title: "done"}).ID
+	h.send(a, text("@owner", "just chatting"))
+	if got := h.needs(); !slices.Equal(got, []string{"question", "approval", "notice"}) {
+		t.Fatalf("needs %v, want log order without plain messages", got)
+	}
+	expect(t, "dismissing a question", h.Dismiss(q), "conflict")
+	expect(t, "dismissing a notice", h.Dismiss(n), "")
+	expect(t, "dismissing again", h.Dismiss(n), "")
+	expect(t, "unknown message", h.Dismiss("M-99"), "not_found")
+	if _, err := h.Reply(hub.Owner, hub.ReplyInput{MessageID: q, Content: "yes"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.needs(); !slices.Equal(got, []string{"approval"}) {
+		t.Fatalf("needs %v", got)
+	}
+	mine := h.send(hub.Owner, hub.SendInput{To: []string{a}, Type: "question", Content: "eta?"}).ID
+	r, err := h.Reply(a, hub.ReplyInput{MessageID: mine, Content: "noon"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := h.needs(); !slices.Equal(got, []string{"approval", "notice"}) {
+		t.Fatalf("an answer for the owner is not visible: %v", got)
+	}
+	expect(t, "dismissing the answer", h.Dismiss(r.ID), "")
+}
+
+// ---- retries ----
+
+// Protects against duplicated work: a retry returns the first ID, even after a restart, and a
+// key reused for something else is refused.
+func TestIdempotencyKeys(t *testing.T) {
+	h := newHub(t)
+	a, b := h.add("a"), h.add("b")
+	h.allow(a, b, hub.CanAssign)
+	h.allow(b, a, hub.CanAssign)
+	work := hub.SendInput{To: []string{"@b"}, Type: "assignment", Title: "x", IdempotencyKey: "k1"}
+	ask := hub.SendInput{To: []string{"@b"}, Type: "question", Content: "ok?", Options: []string{"y", "n"}, IdempotencyKey: "k2"}
+	first, asked := h.send(a, work), h.send(a, ask)
+	answer := hub.ReplyInput{MessageID: asked.ID, Content: "y", IdempotencyKey: "k3"}
+	answered, err := h.Reply(b, answer)
+	if err != nil || first.Replayed {
+		t.Fatal(first, err)
+	}
+	approve := hub.ApprovalInput{Action: "pay", IdempotencyKey: "k4"}
+	approval, err := h.RequestApproval(a, approve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		seq := h.Seq()
+		if r := h.send(a, work); r.ID != first.ID || !r.Replayed {
+			t.Fatalf("assignment retry %+v", r)
+		}
+		// The first answer closed the question; the retry must still succeed.
+		if r, err := h.Reply(b, answer); err != nil || r.ID != answered.ID || !r.Replayed {
+			t.Fatalf("reply retry %+v %v", r, err)
+		}
+		if r, err := h.RequestApproval(a, approve); err != nil || r.ID != approval.ID {
+			t.Fatalf("approval retry %+v %v", r, err)
+		}
+		changed := work
+		changed.Title = "y"
+		_, err := h.Send(a, changed)
+		expect(t, "same key, other content", err, "conflict")
+		_, err = h.RequestApproval(a, hub.ApprovalInput{Action: "x", IdempotencyKey: "k1"})
+		expect(t, "same key, other operation", err, "conflict")
+		if h.Seq() != seq {
+			t.Fatal("a retry recorded something")
+		}
+		h = h.restart()
+	}
+	work.To = []string{"@a"}
+	if r := h.send(b, work); r.Replayed {
+		t.Fatal("one sender's key matched another's")
+	}
+	work.IdempotencyKey = ""
+	_, err = h.Send(b, work)
+	expect(t, "agent assignment without a key", err, "invalid")
+}
+
+// ---- assignments ----
+
+// Protects role boundaries: who may move an assignment, from where, to what.
+func TestAssignmentTransitionsByRole(t *testing.T) {
+	const open, closed, failed = "running", "completed", "failed"
+	for _, tc := range []struct{ role, from, to, want string }{
+		{"assignee", "queued", "received", ""},
+		{"assignee", "queued", "completed", ""},
+		{"assignee", open, "waiting", ""},
+		{"assignee", open, "failed", ""},
+		{"assignee", open, "cancelled", ""},
+		{"assignee", open, "queued", "invalid"},
+		{"assignee", closed, "running", "conflict"},
+		{"assignee", failed, "completed", "conflict"},
+		{"delegator", open, "cancelled", ""},
+		{"delegator", open, "completed", "forbidden"},
+		{"delegator", closed, "cancelled", "conflict"},
+		{"bystander", open, "cancelled", "not_found"},
+		{"bystander", open, "completed", "not_found"},
+		{"owner", open, "completed", ""},
+		{"owner", open, "cancelled", ""},
+		{"owner", open, "queued", "conflict"},
+		{"owner", closed, "queued", ""},
+		{"owner", closed, "cancelled", "conflict"},
+		{"owner", failed, "cancelled", ""},
+		{"owner", failed, "completed", "conflict"},
+		{"owner", open, "running", "invalid"},
+	} {
+		t.Run(tc.role+" "+tc.from+" to "+tc.to, func(t *testing.T) {
+			h := newHub(t)
+			actors := map[string]string{"delegator": h.add("a"), "assignee": h.add("b"), "bystander": h.add("c"), "owner": hub.Owner}
+			h.allow(actors["delegator"], actors["assignee"], hub.CanAssign)
+			id := h.assign(actors["delegator"], actors["assignee"])
+			if tc.from != "queued" {
+				if _, err := h.UpdateAssignment(actors["assignee"], hub.AssignmentUpdate{AssignmentID: id, Status: tc.from, Note: "why"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			seq := h.Seq()
+			got, err := h.UpdateAssignment(actors[tc.role], hub.AssignmentUpdate{AssignmentID: id, Status: tc.to, Note: "why"})
+			expect(t, "update", err, tc.want)
+			if tc.want != "" && h.Seq() != seq {
+				t.Fatal("a refused update was recorded")
+			}
+			if tc.want == "" && tc.role != "delegator" && got.Status != tc.to {
+				t.Fatalf("status %s", got.Status)
+			}
+		})
+	}
+}
+
+// Protects the difference between asking to stop and having stopped.
+func TestCancelIsARequestUntilTheAssigneeStops(t *testing.T) {
+	h := newHub(t)
+	a, b := h.add("a"), h.add("b")
+	h.allow(a, b, hub.CanAssign)
+	id := h.assign(a, b)
+	update := func(actor, status string) hub.Assignment {
+		t.Helper()
+		got, err := h.UpdateAssignment(actor, hub.AssignmentUpdate{AssignmentID: id, Status: status})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	update(b, "running")
+	if len(h.items(a)) != 0 {
+		t.Fatal("starting without a note is not news")
+	}
+	if got := update(a, "cancelled"); got.Status != "running" || !got.CancelRequested {
+		t.Fatalf("a request must not claim the work stopped: %+v", got)
+	}
+	if got := h.last(b); got.Kind != "cancel_request" || !got.Assignment.CancelRequested {
+		t.Fatalf("assignee was not told: %+v", got)
+	}
+	seq := h.Seq()
+	if update(a, "cancelled"); h.Seq() != seq {
+		t.Fatal("asking twice told the assignee twice")
+	}
+	if got := update(b, "cancelled"); got.Status != "cancelled" {
+		t.Fatal(got)
+	}
+	if got := h.last(a); got.Kind != "assignment_update" || got.Assignment.Status != "cancelled" {
+		t.Fatalf("delegator was not told: %+v", got)
+	}
+	if got := update(hub.Owner, "queued"); got.CancelRequested {
+		t.Fatal("a reopened assignment still asks to be cancelled")
+	}
+	if h.last(a).Assignment.Status != "queued" || h.last(b).Assignment.Status != "queued" {
+		t.Fatal("both sides must hear about the owner's change")
+	}
+}
+
+// Protects reporting: blocked and failed work explains itself, and reaches the owner only if theirs.
+func TestBlockedWorkNeedsANoteAndReachesWhoeverGaveIt(t *testing.T) {
+	h := newHub(t)
+	a, b := h.add("a"), h.add("b")
+	h.allow(a, b, hub.CanAssign)
+	delegated, owned := h.assign(a, b), h.assign(hub.Owner, b)
+	for _, status := range []string{"waiting", "failed"} {
+		_, err := h.UpdateAssignment(b, hub.AssignmentUpdate{AssignmentID: owned, Status: status})
+		expect(t, status+" without a note", err, "invalid")
+		for _, id := range []string{delegated, owned} {
+			if _, err := h.UpdateAssignment(b, hub.AssignmentUpdate{AssignmentID: id, Status: status, Note: "no access"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := h.needs(); !slices.Equal(got, []string{"assignment." + status}) {
+			t.Fatalf("needs %v", got)
+		}
+		if got := h.last(a); got.Content != status+": no access" {
+			t.Fatalf("delegator reads %q", got.Content)
+		}
+	}
+	if _, err := h.UpdateAssignment(hub.Owner, hub.AssignmentUpdate{AssignmentID: owned, Status: "queued"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.needs(); len(got) != 0 {
+		t.Fatalf("reopened work still needs the owner: %v", got)
+	}
+	mine, given, _, err := h.Open(b)
+	if err != nil || len(mine) != 1 || mine[0].ID != owned || len(given) != 0 {
+		t.Fatalf("open work %+v %+v %v", mine, given, err)
+	}
+}
+
+// ---- approvals ----
+
+// Protects consent: one decision, by the owner, before it expires.
+func TestApprovalsExpireAndAreDecidedOnce(t *testing.T) {
+	h := newHub(t)
+	a := h.add("a")
+	p, err := h.RequestApproval(a, hub.ApprovalInput{Action: "send email", TTLMinutes: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	later := time.Now().Add(6 * time.Minute)
+	if len(h.Snapshot(later).NeedsYou) != 0 {
+		t.Fatal("an expired approval still needs the owner")
+	}
+	_, err = h.DecideApproval(p.ID, "approve", later)
+	expect(t, "expired", err, "expired")
+	_, err = h.DecideApproval(p.ID, "maybe", time.Now())
+	expect(t, "neither yes nor no", err, "invalid")
+	_, err = h.DecideApproval(p.ID, "deny", time.Now())
+	expect(t, "deny", err, "")
+	_, err = h.DecideApproval(p.ID, "approve", time.Now())
+	expect(t, "deciding twice", err, "conflict")
+	if got := h.last(a); got.Kind != "decision" || got.Content != "deny" || got.ApprovalID != p.ID || got.Action != "send email" {
+		t.Fatalf("decision %+v", got)
+	}
+}
+
+// ---- inbox ----
+
+// Protects delivery: paging loses nothing, acks are private and repeatable, and a session
+// without a cursor finds what is still unacknowledged.
+func TestInboxPagesAndAcks(t *testing.T) {
+	h := newHub(t)
+	a, b := h.add("a"), h.add("b")
+	for i := range 5 {
+		h.send(hub.Owner, text(a, fmt.Sprint("a", i)))
+		h.send(hub.Owner, text(b, fmt.Sprint("b", i)))
+	}
+	var seen []int64
+	cursor := new(int64)
+	for {
+		page, err := h.Inbox(a, cursor, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, it := range page.Items {
+			seen = append(seen, it.Seq)
+		}
+		cursor = &page.Cursor
+		if !page.HasMore {
+			break
+		}
+	}
+	if len(seen) != 5 || *cursor != h.Seq() {
+		t.Fatalf("paged %v, cursor %d of %d", seen, *cursor, h.Seq())
+	}
+	foreign := h.items(b)[0].Seq
+	if n, err := h.Ack(a, []int64{seen[0], seen[0], seen[3], foreign, 9999}); n != 2 || err != nil {
+		t.Fatalf("acked %d %v", n, err)
+	}
+	before := h.Seq()
+	if n, _ := h.Ack(a, []int64{seen[0], foreign}); n != 0 || h.Seq() != before {
+		t.Fatal("repeating an ack recorded something")
+	}
+	if page, _ := h.Inbox(b, nil, 10); page.Unacked != 5 {
+		t.Fatal("an ack reached another inbox")
+	}
+	page, _ := h.Inbox(a, nil, 2)
+	if len(page.Items) != 2 || page.Items[0].Seq != seen[1] || page.Items[1].Seq != seen[2] || !page.HasMore || page.Unacked != 3 {
+		t.Fatalf("fresh session reads %+v", page)
+	}
+	if n, unacked, _ := h.Newest(a); n.Seq != seen[4] || unacked != 3 {
+		t.Fatalf("newest %+v %d", n, unacked)
+	}
+}
+
+// ---- agents ----
+
+// Protects addressing: handles are unique among active agents, and references follow the ID.
+func TestHandles(t *testing.T) {
+	h := newHub(t)
+	a := h.add("Muse Bot!")
+	if got, _ := h.Agent(a); got.Handle != "muse-bot" {
+		t.Fatalf("derived handle %q", got.Handle)
+	}
+	if got, _ := h.Agent(h.add("muse bot")); got.Handle != "muse-bot-2" {
+		t.Fatalf("second agent with that name got %q", got.Handle)
+	}
+	for name, want := range map[string]string{"妙思": "agent", "owner": "owner-2", "All": "all-2"} {
+		if got, _ := h.Agent(h.add(name)); got.Handle != want {
+			t.Errorf("%s got %q, want %q", name, got.Handle, want)
+		}
+	}
+	set := func(id, handle string) error {
+		_, err := h.UpdateAgent(id, hub.AgentInput{Handle: &handle})
+		return err
+	}
+	for handle, want := range map[string]string{"owner": "invalid", "ALL": "invalid", "a b": "invalid", "": "invalid", "@Muse-Bot-2": "conflict"} {
+		expect(t, "handle "+handle, set(a, handle), want)
+	}
+	h.send(hub.Owner, text("@MUSE-BOT", "before"))
+	expect(t, "rename", set(a, "@Muse"), "")
+	if h.last(a).Content != "before" {
+		t.Fatal("rename lost history")
+	}
+	_, err := h.Send(hub.Owner, text("@muse-bot", "x"))
+	expect(t, "old handle", err, "not_found")
+	if err := h.RemoveAgent("@muse"); err != nil {
+		t.Fatal(err)
+	}
+	h = h.restart()
+	next := h.add("muse")
+	if got, _ := h.Agent("@muse"); got.ID != next || next == a || len(h.items(next)) != 0 {
+		t.Fatal("a reused handle inherited its former agent")
+	}
+}
+
+// Protects against inheritance: a removed agent's tokens, work, contacts and keys end with it.
+func TestRemovedAgentLeavesNothingToItsNamesake(t *testing.T) {
+	h := newHub(t)
+	name := "same"
+	old, token, err := h.AddAgent(hub.AgentInput{Name: &name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	friend := h.add("friend")
+	h.allow(friend, old.ID, hub.CanAssign)
+	id := h.assign(friend, old.ID)
+	note := hub.SendInput{To: []string{"@owner"}, Type: "notice", Title: "x", IdempotencyKey: "k"}
+	first := h.send(old.ID, note)
+	oldSeq := h.items(old.ID)[0].Seq
+	if err := h.RemoveAgent(old.ID); err != nil {
+		t.Fatal(err)
+	}
+	next := h.add("same")
+	_, err = h.Send(old.ID, text("@owner", "x"))
+	expect(t, "removed agent writes", err, "not_found")
+	_, err = h.Inbox(old.ID, nil, 1)
+	expect(t, "removed agent reads", err, "not_found")
+	expect(t, "side effects for a removed agent", h.WhileLive(old.ID, func() error { t.Error("ran"); return nil }), "not_found")
+	if _, ok := h.Authenticate(token); ok {
+		t.Fatal("old token works")
+	}
+	_, err = h.Assignment(next, id)
+	expect(t, "old assignment", err, "not_found")
+	_, err = h.Send(friend, text("@same", "x"))
+	expect(t, "contact moved to the namesake", err, "not_found")
+	if n, _ := h.Ack(next, []int64{oldSeq}); n != 0 {
+		t.Fatal("acked the former agent's item")
+	}
+	if r := h.send(next, note); r.Replayed || r.ID == first.ID {
+		t.Fatal("inherited an idempotency key")
+	}
+}
+
+// Protects credentials: rotation ends the old token at once, across restarts.
+func TestTokensRotate(t *testing.T) {
+	h := newHub(t)
+	name := "a"
+	a, token, err := h.AddAgent(hub.AgentInput{Name: &name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := h.RotateToken("@a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h = h.restart()
+	if _, ok := h.Authenticate(token); ok {
+		t.Fatal("old token works")
+	}
+	if got, ok := h.Authenticate(next); !ok || got.ID != a.ID {
+		t.Fatal("new token does not work")
+	}
+}
+
+// Protects secrets: wake credentials never enter the log, and go when the config or agent goes.
 func TestWakeSecretsStayOutOfTheLog(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "heimdall.db")
-	h := open(t, path)
-	r, _, err := h.AddResident(hub.ResidentInput{Name: "Duet", Wake: &hub.Wake{Type: "claude_routine", RoutineID: "trig_1", Token: "secret-a"}})
+	h := newHub(t)
+	a := h.add("duet")
+	count := func(query string) (n int) {
+		t.Helper()
+		if err := h.store.DB().QueryRow(query).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	wake := func(w hub.Wake) {
+		t.Helper()
+		if _, err := h.UpdateAgent(a, hub.AgentInput{Wake: &w}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wake(hub.Wake{Type: "claude_routine", RoutineID: "trig_1", Token: "secret-a"})
+	wake(hub.Wake{Type: "webhook", URL: "https://x.example/w", Bearer: "secret-b"})
+	if n := count("SELECT COUNT(*) FROM events WHERE data LIKE '%secret-%'"); n != 0 {
+		t.Fatalf("%d events hold secrets", n)
+	}
+	h = h.restart()
+	if got, _ := h.Agent(a); got.Wake.Bearer != "secret-b" || got.Wake.Token != "" {
+		t.Fatalf("restored wake %+v", got.Wake)
+	}
+	wake(hub.Wake{Type: "none"})
+	if n := count("SELECT COUNT(*) FROM wake_secrets"); n != 0 {
+		t.Fatal("a wake without secrets kept some")
+	}
+	wake(hub.Wake{Type: "webhook", URL: "https://x.example/w", Bearer: "secret-c"})
+	if err := h.RemoveAgent(a); err != nil {
+		t.Fatal(err)
+	}
+	if n := count("SELECT COUNT(*) FROM wake_secrets"); n != 0 {
+		t.Fatal("a removed agent left secrets")
+	}
+}
+
+// Protects the log from malformed input: nothing refused is recorded.
+func TestInvalidInputIsRefused(t *testing.T) {
+	h := newHub(t)
+	a := h.add("a")
+	long := strings.Repeat("字", 201)
+	empty, bad := "", "x"
+	send := func(in hub.SendInput) error {
+		in.To = []string{a}
+		_, err := h.Send(hub.Owner, in)
+		return err
+	}
+	create := func(in hub.AgentInput) error { _, _, err := h.AddAgent(in); return err }
+	seq := h.Seq()
+	for what, err := range map[string]error{
+		"no name":               create(hub.AgentInput{}),
+		"empty name":            create(hub.AgentInput{Name: &empty}),
+		"unknown wake":          create(hub.AgentInput{Name: &bad, Wake: &hub.Wake{Type: "pigeon"}}),
+		"ftp webhook":           create(hub.AgentInput{Name: &bad, Wake: &hub.Wake{Type: "webhook", URL: "ftp://x"}}),
+		"unknown type":          send(hub.SendInput{Type: "task", Content: "x"}),
+		"reply through send":    send(hub.SendInput{Type: "reply", Content: "x"}),
+		"empty message":         send(hub.SendInput{Content: " "}),
+		"untitled notice":       send(hub.SendInput{Type: "notice", Content: "x"}),
+		"untitled assignment":   send(hub.SendInput{Type: "assignment", Content: "x"}),
+		"long title":            send(hub.SendInput{Type: "assignment", Title: long}),
+		"one option":            send(hub.SendInput{Type: "question", Content: "x", Options: []string{"a"}}),
+		"options on a message":  send(hub.SendInput{Content: "x", Options: []string{"a", "b"}}),
+		"script url":            send(hub.SendInput{Content: "x", URL: "javascript:x"}),
+		"assignment about work": send(hub.SendInput{Type: "assignment", Title: "x", AssignmentID: h.assignOnce(a)}),
+	} {
+		expect(t, what, err, "invalid")
+	}
+	if h.Seq() != seq+1 { // assignOnce
+		t.Fatal("refused input was recorded")
+	}
+	_, err := h.Send(hub.Owner, hub.SendInput{Content: "x"})
+	expect(t, "no recipient", err, "invalid")
+	_, err = h.UpdateAgent(a, hub.AgentInput{Contacts: map[string]string{"@a": hub.CanMessage}})
+	expect(t, "itself as a contact", err, "not_found")
+}
+
+func (f *fixture) assignOnce(to string) string { return f.assign(hub.Owner, to) }
+
+// ---- concurrency ----
+
+// Protects latency: a slow disk delays writers, not readers.
+func TestReadsDoNotWaitForACommit(t *testing.T) {
+	h := newHub(t)
+	a := h.add("a")
+	tx, err := h.store.DB().Begin() // holds the only connection, like a commit stuck on fsync
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.UpdateResident(r.ID, hub.ResidentPatch{Wake: &hub.Wake{Type: "webhook", URL: "https://x.example/w", Bearer: "secret-b"}}); err != nil {
+	sent := make(chan error, 1)
+	go func() { _, err := h.Send(hub.Owner, text(a, "x")); sent <- err }()
+	time.Sleep(20 * time.Millisecond)
+	read := make(chan int, 1)
+	go func() {
+		page, _ := h.Inbox(a, nil, 10)
+		h.Snapshot(time.Now())
+		read <- page.Unacked
+	}()
+	select {
+	case n := <-read:
+		if n != 0 {
+			t.Error("read an uncommitted message")
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("a read waited for a commit")
+	}
+	_ = tx.Rollback()
+	if err := <-sent; err != nil {
 		t.Fatal(err)
 	}
-	st, err := store.Open(context.Background(), path)
-	if err != nil {
-		t.Fatal(err)
+}
+
+// Protects the write path: concurrent commands get distinct IDs, and one key creates one record.
+func TestConcurrentWritesSerialize(t *testing.T) {
+	h := newHub(t)
+	a := h.add("a")
+	var wg sync.WaitGroup
+	ids := make(chan string, 40)
+	for i := range 40 {
+		wg.Go(func() {
+			in := text("@owner", "x")
+			if i%2 == 0 {
+				in.IdempotencyKey = "same"
+			}
+			r, err := h.Send(a, in)
+			if err != nil {
+				t.Error(err)
+			}
+			ids <- r.ID
+		})
 	}
-	defer st.Close()
-	var leaked int
-	if err := st.DB().QueryRow("SELECT COUNT(*) FROM events WHERE data LIKE '%secret-%'").Scan(&leaked); err != nil || leaked != 0 {
-		t.Fatalf("%d events hold wake secrets: %v", leaked, err)
+	wg.Wait()
+	close(ids)
+	distinct := map[string]bool{}
+	for id := range ids {
+		distinct[id] = true
 	}
-	again, err := hub.New(context.Background(), st, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := again.Resident(r.ID)
-	if err != nil || got.Wake.Bearer != "secret-b" || got.Wake.Token != "" {
-		t.Fatalf("replayed wake = %+v, %v", got.Wake, err)
-	}
-	var kept int
-	if _, err := again.UpdateResident(r.ID, hub.ResidentPatch{Wake: &hub.Wake{Type: "none"}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.DB().QueryRow("SELECT COUNT(*) FROM wake_secrets").Scan(&kept); err != nil || kept != 0 {
-		t.Fatalf("wake without secrets kept %d rows: %v", kept, err)
-	}
-	if _, err := again.UpdateResident(r.ID, hub.ResidentPatch{Wake: &hub.Wake{Type: "claude_routine", RoutineID: "trig_2", Token: "secret-c"}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := again.RemoveResident(r.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.DB().QueryRow("SELECT COUNT(*) FROM wake_secrets").Scan(&kept); err != nil || kept != 0 {
-		t.Fatalf("removed resident left %d wake secrets: %v", kept, err)
+	if len(distinct) != 21 || len(h.Snapshot(time.Now()).Messages) != 21 {
+		t.Fatalf("%d distinct IDs, want 21", len(distinct))
 	}
 }

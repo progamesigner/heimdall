@@ -1,9 +1,11 @@
 package hub
 
 import (
+	"cmp"
 	"encoding/json"
+	"maps"
+	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -11,15 +13,20 @@ import (
 	"github.com/progamesigner/heimdall/internal/store"
 )
 
+// Owner is the reserved ID and handle of the person every agent may reach.
 const Owner = "owner"
 
-var TaskStatuses = []string{"queued", "received", "running", "waiting", "completed", "failed", "cancelled"}
+// Contact levels: what one agent may start with another. Assign includes message.
+const (
+	CanMessage = "message"
+	CanAssign  = "assign"
+)
 
 func Final(status string) bool {
 	return status == "completed" || status == "failed" || status == "cancelled"
 }
 
-// Wake says how to nudge a resident that cannot listen on its own.
+// Wake says how to nudge an agent that cannot listen on its own.
 type Wake struct {
 	Type      string   `json:"type"`
 	URL       string   `json:"url,omitempty"`
@@ -32,10 +39,10 @@ type Wake struct {
 }
 
 // split returns the wake config without credentials and the credentials on their own.
-func (w Wake) split() (Wake, *store.WakeSecret) {
+func (w Wake) split() (*Wake, *store.WakeSecret) {
 	ws := &store.WakeSecret{Bearer: w.Bearer, Secret: w.Secret, Token: w.Token}
-	w.Bearer, w.Secret, w.Token = "", "", ""
-	return w, ws
+	w.fill(store.WakeSecret{})
+	return &w, ws
 }
 
 func (w *Wake) fill(ws store.WakeSecret) {
@@ -48,108 +55,104 @@ type WakeResult struct {
 	Detail string    `json:"detail"`
 }
 
-type Resident struct {
-	generation int64
-	ID         string      `json:"id"`
-	Name       string      `json:"name"`
-	Kind       string      `json:"kind"`
-	Wake       Wake        `json:"wake"`
-	TokenHash  string      `json:"-"`
-	Active     bool        `json:"active"`
-	JoinedAt   time.Time   `json:"joinedAt"`
-	LastSeenAt *time.Time  `json:"lastSeenAt,omitempty"`
-	LastWake   *WakeResult `json:"lastWake,omitempty"`
+// Agent is a participant. Its ID never changes or returns; its handle is unique while it is active.
+type Agent struct {
+	ID           string            `json:"id"`
+	Handle       string            `json:"handle"`
+	Name         string            `json:"name"`
+	Kind         string            `json:"kind"`
+	Description  string            `json:"description,omitempty"`
+	Capabilities []string          `json:"capabilities,omitempty"`
+	Contacts     map[string]string `json:"contacts,omitempty"` // agent ID -> CanMessage or CanAssign
+	Wake         Wake              `json:"wake"`
+	TokenHash    string            `json:"-"`
+	Active       bool              `json:"active"`
+	JoinedAt     time.Time         `json:"joinedAt"`
+	LastSeenAt   *time.Time        `json:"lastSeenAt,omitempty"`
+	LastWake     *WakeResult       `json:"lastWake,omitempty"`
+	at           string            // "@" + Handle, built once because every inbox item shows it
 }
 
-type Task struct {
-	ID        string    `json:"id"`
-	To        string    `json:"to"`
-	From      string    `json:"from"`
-	Title     string    `json:"title"`
-	Body      string    `json:"body"`
-	Status    string    `json:"status"`
-	CreatedAt time.Time `json:"createdAt"`
-	UpdatedAt time.Time `json:"updatedAt"`
-	Note      *string   `json:"note,omitempty"`
-	Result    *string   `json:"result,omitempty"`
-	ParentID  string    `json:"parentId,omitempty"`
+// Message is one communication: a message, question, notice or reply.
+type Message struct {
+	ID           string    `json:"id"`
+	From         string    `json:"from"`
+	To           []string  `json:"to"`
+	Type         string    `json:"type"`
+	Title        string    `json:"title,omitempty"`
+	Content      string    `json:"content"`
+	Options      []string  `json:"options,omitempty"`
+	URL          string    `json:"url,omitempty"`
+	ReplyTo      string    `json:"replyTo,omitempty"`
+	AssignmentID string    `json:"assignmentId,omitempty"`
+	CreatedAt    time.Time `json:"createdAt"`
+	RepliedBy    []string  `json:"repliedBy,omitempty"`
+	Dismissed    bool      `json:"dismissed,omitempty"`
 }
 
-func (t *Task) readableBy(resident string) bool {
-	return t != nil && (t.To == resident || t.From == resident)
+// Assignment is work one participant gave another. CancelRequested asks the assignee to stop;
+// only the status says whether it did.
+type Assignment struct {
+	ID              string    `json:"id"`
+	From            string    `json:"from"`
+	To              string    `json:"to"`
+	Title           string    `json:"title"`
+	Description     string    `json:"description"`
+	Status          string    `json:"status"`
+	CancelRequested bool      `json:"cancelRequested,omitempty"`
+	Note            *string   `json:"note,omitempty"`
+	Result          *string   `json:"result,omitempty"`
+	CreatedAt       time.Time `json:"createdAt"`
+	UpdatedAt       time.Time `json:"updatedAt"`
 }
 
-type Question struct {
-	ID         string     `json:"id"`
-	From       string     `json:"from"`
-	TaskID     string     `json:"taskId,omitempty"`
-	Text       string     `json:"text"`
-	Options    []string   `json:"options,omitempty"`
-	AskedAt    time.Time  `json:"askedAt"`
-	Answer     *string    `json:"answer,omitempty"`
-	AnsweredAt *time.Time `json:"answeredAt,omitempty"`
+func (a *Assignment) readableBy(actor string) bool {
+	return a != nil && (actor == Owner || actor == a.To || actor == a.From)
 }
 
 type Approval struct {
-	ID          string     `json:"id"`
-	From        string     `json:"from"`
-	TaskID      string     `json:"taskId,omitempty"`
-	Action      string     `json:"action"`
-	Detail      string     `json:"detail"`
-	RequestedAt time.Time  `json:"requestedAt"`
-	ExpiresAt   time.Time  `json:"expiresAt"`
-	Decision    string     `json:"decision,omitempty"`
-	DecidedAt   *time.Time `json:"decidedAt,omitempty"`
-}
-
-type Notice struct {
-	ID        string    `json:"id"`
-	From      string    `json:"from"`
-	Title     string    `json:"title"`
-	Body      string    `json:"body"`
-	URL       string    `json:"url,omitempty"`
-	PostedAt  time.Time `json:"postedAt"`
-	Dismissed bool      `json:"dismissed"`
-}
-
-type Message struct {
-	ID     string    `json:"id"`
-	From   string    `json:"from"`
-	To     string    `json:"to"`
-	Text   string    `json:"text"`
-	TaskID string    `json:"taskId,omitempty"`
-	At     time.Time `json:"at"`
+	ID           string     `json:"id"`
+	From         string     `json:"from"`
+	AssignmentID string     `json:"assignmentId,omitempty"`
+	Action       string     `json:"action"`
+	Detail       string     `json:"detail"`
+	RequestedAt  time.Time  `json:"requestedAt"`
+	ExpiresAt    time.Time  `json:"expiresAt"`
+	Decision     string     `json:"decision,omitempty"`
+	DecidedAt    *time.Time `json:"decidedAt,omitempty"`
 }
 
 // Data is the payload of every event type; each type sets the fields it needs.
 type Data struct {
-	ID        string     `json:"id,omitempty"`
-	Name      string     `json:"name,omitempty"`
-	Kind      string     `json:"kind,omitempty"`
-	Wake      *Wake      `json:"wake,omitempty"`
-	TokenHash string     `json:"tokenHash,omitempty"`
-	To        string     `json:"to,omitempty"`
-	Title     string     `json:"title,omitempty"`
-	Body      string     `json:"body,omitempty"`
-	ParentID  string     `json:"parentId,omitempty"`
-	Status    string     `json:"status,omitempty"`
-	Note      *string    `json:"note,omitempty"`
-	Result    *string    `json:"result,omitempty"`
-	Text      string     `json:"text,omitempty"`
-	Options   []string   `json:"options,omitempty"`
-	TaskID    string     `json:"taskId,omitempty"`
-	Answer    string     `json:"answer,omitempty"`
-	Action    string     `json:"action,omitempty"`
-	Detail    string     `json:"detail,omitempty"`
-	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
-	Decision  string     `json:"decision,omitempty"`
-	URL       string     `json:"url,omitempty"`
-	Seqs      []int64    `json:"seqs,omitempty"`
-	Resident  string     `json:"resident,omitempty"`
-	Adapter   string     `json:"adapter,omitempty"`
-	OK        bool       `json:"ok,omitempty"`
-	Idem      string     `json:"idem,omitempty"`
-	// wakeSecret rides with a resident event to the side table; json never sees it.
+	ID           string            `json:"id,omitempty"`
+	Handle       string            `json:"handle,omitempty"`
+	Name         string            `json:"name,omitempty"`
+	Kind         string            `json:"kind,omitempty"`
+	Description  *string           `json:"description,omitempty"`
+	Capabilities *[]string         `json:"capabilities,omitempty"`
+	Contacts     map[string]string `json:"contacts,omitempty"`
+	Wake         *Wake             `json:"wake,omitempty"`
+	TokenHash    string            `json:"tokenHash,omitempty"`
+	To           []string          `json:"to,omitempty"`
+	Title        string            `json:"title,omitempty"`
+	Content      string            `json:"content,omitempty"`
+	Options      []string          `json:"options,omitempty"`
+	URL          string            `json:"url,omitempty"`
+	ReplyTo      string            `json:"replyTo,omitempty"`
+	AssignmentID string            `json:"assignmentId,omitempty"`
+	Status       string            `json:"status,omitempty"`
+	Note         *string           `json:"note,omitempty"`
+	Result       *string           `json:"result,omitempty"`
+	Action       string            `json:"action,omitempty"`
+	Detail       string            `json:"detail,omitempty"`
+	ExpiresAt    *time.Time        `json:"expiresAt,omitempty"`
+	Decision     string            `json:"decision,omitempty"`
+	Seqs         []int64           `json:"seqs,omitempty"`
+	Agent        string            `json:"agent,omitempty"`
+	Adapter      string            `json:"adapter,omitempty"`
+	OK           bool              `json:"ok,omitempty"`
+	Idem         string            `json:"idem,omitempty"`
+	// wakeSecret rides with an agent event to the side table; json never sees it.
 	wakeSecret *store.WakeSecret
 }
 
@@ -168,337 +171,492 @@ func decode(e store.Event) (Ev, error) {
 	return Ev{Seq: e.Seq, At: e.At, Type: e.Type, Actor: e.Actor, D: d}, err
 }
 
-// State is the projection of the log. Hub guards it with its lock.
-type State struct {
-	byToken         map[string]string
-	open            map[string]map[string]*Task
-	recentMessages  recent[Message]
-	recentNotices   recent[Notice]
-	recentApprovals recent[Approval]
-	recentQuestions recent[Question]
-	recentTasks     recent[Task]
-	Seq             int64
-	Residents       map[string]*Resident
-	Tasks           map[string]*Task
-	Questions       map[string]*Question
-	Approvals       map[string]*Approval
-	Notices         map[string]*Notice
-	Messages        map[string]*Message
-	pending         map[string]map[int64]int // resident -> sequence -> inbox offset
-	idem            map[string]string        // actor + "\x00" + operation + "\x00" + key -> entity id
-	counters        map[string]int
-	inboxes         map[string][]Item // resident -> deliveries, oldest first
-	needs           map[string]Need
+// state is the projection of the log. Hub guards it with its locks.
+type state struct {
+	seq         int64
+	agents      map[string]*Agent
+	handles     map[string]string // handle -> active agent ID
+	tokens      map[string]string // token hash -> agent ID
+	messages    map[string]*Message
+	assignments map[string]*Assignment
+	approvals   map[string]*Approval
+	open        map[string]map[string]*Assignment // agent ID -> unfinished work it gave or was given
+	inboxes     map[string]*inbox
+	needs       map[string]Need
+	keyed       map[string]Ev // actor + "\x00" + idempotency key -> the write that used it
+	counters    map[string]int
+
+	recentMessages    recent[Message]
+	recentAssignments recent[Assignment]
+	recentApprovals   recent[Approval]
 }
 
-func newState() *State {
-	return &State{
-		byToken: map[string]string{}, open: map[string]map[string]*Task{},
-		Residents: map[string]*Resident{}, Tasks: map[string]*Task{}, Questions: map[string]*Question{},
-		Approvals: map[string]*Approval{}, Notices: map[string]*Notice{}, Messages: map[string]*Message{},
-		pending: map[string]map[int64]int{}, idem: map[string]string{}, counters: map[string]int{}, inboxes: map[string][]Item{}, needs: map[string]Need{},
+func newState() *state {
+	return &state{
+		agents: map[string]*Agent{}, handles: map[string]string{}, tokens: map[string]string{},
+		messages: map[string]*Message{}, assignments: map[string]*Assignment{}, approvals: map[string]*Approval{},
+		open: map[string]map[string]*Assignment{}, inboxes: map[string]*inbox{}, needs: map[string]Need{},
+		keyed: map[string]Ev{}, counters: map[string]int{},
 	}
 }
 
-func (s *State) nextID(prefix string) string {
+func (s *state) nextID(prefix string) string {
 	return prefix + "-" + strconv.Itoa(s.counters[prefix]+1)
 }
 
-func (s *State) bump(id string) {
-	prefix, n, ok := strings.Cut(id, "-")
-	if !ok {
-		return
-	}
-	if v, err := strconv.Atoi(n); err == nil && v > s.counters[prefix] {
-		s.counters[prefix] = v
+func (s *state) bump(id string) {
+	if prefix, n, ok := strings.Cut(id, "-"); ok {
+		if v, err := strconv.Atoi(n); err == nil && v > s.counters[prefix] {
+			s.counters[prefix] = v
+		}
 	}
 }
 
-// apply folds one event in and returns the resident it is news for, if any.
-func (s *State) apply(e Ev) string {
-	s.Seq = e.Seq
-	var to string
-	it := Item{Seq: e.Seq, At: e.At, From: e.Actor}
-	d := e.D
-	if d.Idem != "" {
-		s.idem[e.Actor+"\x00"+e.Type+"\x00"+d.Idem] = d.ID
-	}
+func (s *state) live(id string) bool {
+	a := s.agents[id]
+	return a != nil && a.Active
+}
 
-	if r := s.Residents[e.Actor]; r != nil {
-		at := e.At
-		r.LastSeenAt = &at
+var notHandle = regexp.MustCompile(`[^a-z0-9]+`)
+
+// freeHandle derives an unused handle from a display name. Logs older than handles rely on it too.
+func (s *state) freeHandle(name string) string {
+	base := strings.Trim(notHandle.ReplaceAllString(strings.ToLower(name), "-"), "-")
+	base = strings.TrimRight(base[:min(len(base), 28)], "-")
+	if base == "" {
+		base = "agent"
+	}
+	for n, handle := 2, base; ; n++ {
+		if handle != Owner && handle != "all" && s.handles[handle] == "" {
+			return handle
+		}
+		handle = base + "-" + strconv.Itoa(n)
+	}
+}
+
+// resolve maps "@handle", a bare handle or an ID to the ID of the owner or an active agent.
+func (s *state) resolve(address string) (string, bool) {
+	handle, at := strings.CutPrefix(strings.ToLower(address), "@")
+	if handle == Owner {
+		return Owner, true
+	}
+	if !at && s.live(address) {
+		return address, true
+	}
+	id, ok := s.handles[handle]
+	return id, ok
+}
+
+func (s *state) handleOf(id string) string {
+	if a := s.agents[id]; a != nil {
+		return a.at
+	}
+	return "@" + id
+}
+
+// apply folds one event in and returns the agents it is news for.
+func (s *state) apply(e Ev) []string {
+	s.seq = e.Seq
+	d := e.D
+	var to []string
+	item := entry{seq: e.Seq, at: e.At, from: e.Actor}
+	if d.Idem != "" {
+		s.keyed[e.Actor+"\x00"+d.Idem] = e
+	}
+	if a := s.agents[e.Actor]; a != nil {
+		a.LastSeenAt = &e.At
 	}
 	switch e.Type {
-	case "resident.added":
-		if old := s.Residents[d.ID]; old != nil {
-			delete(s.byToken, old.TokenHash)
+	case "agent.added":
+		if old := s.agents[d.ID]; old != nil {
+			s.release(old)
 		}
-		s.Residents[d.ID] = &Resident{generation: e.Seq, ID: d.ID, Kind: d.Kind, Active: true, JoinedAt: e.At}
-		fallthrough
-	case "resident.updated":
-		if r := s.Residents[d.ID]; r != nil {
-			if d.Name != "" {
-				r.Name = d.Name
-			}
-			if d.Wake != nil {
-				r.Wake = *d.Wake
-				if d.wakeSecret != nil {
-					r.Wake.fill(*d.wakeSecret)
-				}
-			}
-			if d.TokenHash != "" {
-				delete(s.byToken, r.TokenHash)
-				s.byToken[d.TokenHash] = r.ID
-				r.TokenHash = d.TokenHash
-			}
+		if d.Handle == "" {
+			d.Handle = s.freeHandle(d.Name)
 		}
-	case "resident.removed":
-		if r := s.Residents[d.ID]; r != nil {
-			delete(s.byToken, r.TokenHash)
-			r.Active = false
-			r.Wake.fill(store.WakeSecret{})
+		s.agents[d.ID] = &Agent{ID: d.ID, Kind: d.Kind, Active: true, JoinedAt: e.At}
+		s.describe(s.agents[d.ID], d)
+	case "agent.updated":
+		if a := s.agents[d.ID]; a != nil {
+			s.describe(a, d)
 		}
-	case "task.created":
-		to = d.To
-		it.Kind, it.TaskID, it.Title, it.Text = "task", d.ID, d.Title, d.Body
+	case "agent.removed":
+		if a := s.agents[d.ID]; a != nil {
+			s.release(a)
+			a.Active = false
+			a.Wake.fill(store.WakeSecret{})
+		}
+	case "message.sent":
 		s.bump(d.ID)
-		s.Tasks[d.ID] = &Task{ID: d.ID, To: d.To, From: e.Actor, Title: d.Title, Body: d.Body, Status: "queued", CreatedAt: e.At, UpdatedAt: e.At, ParentID: d.ParentID}
-		if s.open[d.To] == nil {
-			s.open[d.To] = map[string]*Task{}
+		m := &Message{ID: d.ID, From: e.Actor, To: d.To, Type: d.Kind, Title: d.Title, Content: d.Content, Options: d.Options,
+			URL: d.URL, ReplyTo: d.ReplyTo, AssignmentID: d.AssignmentID, CreatedAt: e.At}
+		s.messages[d.ID] = m
+		s.recentMessages.touch(m, 100)
+		original := s.messages[d.ReplyTo]
+		if original != nil {
+			original.RepliedBy = append(original.RepliedBy, e.Actor)
+			if e.Actor == Owner {
+				delete(s.needs, original.ID)
+			}
 		}
-		s.open[d.To][d.ID] = s.Tasks[d.ID]
-		s.recentTasks.add(s.Tasks[d.ID], e.At, 200)
-	case "task.status":
+		to, item.kind, item.message = d.To, d.Kind, m
+		if slices.Contains(d.To, Owner) {
+			n := Need{order: e.Seq, ID: d.ID, From: e.Actor, Text: cmp.Or(d.Title, d.Content), At: e.At, AssignmentID: d.AssignmentID, Options: d.Options}
+			switch {
+			case d.Kind == "question":
+				n.Kind = "question"
+				s.needs[d.ID] = n
+			case d.Kind == "notice", original != nil && original.Type == "question":
+				n.Kind = "notice"
+				s.needs[d.ID] = n
+			}
+		}
+	case "message.dismissed":
 		delete(s.needs, d.ID)
-		if t := s.Tasks[d.ID]; t != nil {
-			old := t.UpdatedAt
-			t.Status, t.UpdatedAt = d.Status, e.At
-			if Final(t.Status) {
-				delete(s.open[t.To], t.ID)
-			} else {
-				s.open[t.To][t.ID] = t
-			}
-			if e.At.Before(old) {
-				// A clock rollback can bring an evicted task back into the window.
-				s.recentTasks = s.recentTasks[:0]
-				for _, task := range s.Tasks {
-					s.recentTasks.add(task, task.UpdatedAt, 200)
-				}
-			} else {
-				if i := slices.Index(s.recentTasks, entry[Task]{old, t}); i >= 0 {
-					s.recentTasks = slices.Delete(s.recentTasks, i, i+1)
-				}
-				s.recentTasks.add(t, e.At, 200)
-			}
-			if e.Actor == Owner && t.To != Owner {
-				to = t.To
-				it.Kind, it.TaskID, it.Text = "task_update", d.ID, "owner set status to "+d.Status
-				if d.Note != nil {
-					it.Text = withDetail(it.Text, *d.Note)
-				}
+		if m := s.messages[d.ID]; m != nil {
+			m.Dismissed = true
+		}
+	case "assignment.created":
+		s.bump(d.ID)
+		a := &Assignment{ID: d.ID, From: e.Actor, To: d.To[0], Title: d.Title, Description: d.Content, Status: "queued", CreatedAt: e.At, UpdatedAt: e.At}
+		s.assignments[d.ID] = a
+		s.track(a)
+		to, item.kind, item.assignment = d.To, "assignment", a
+	case "assignment.updated":
+		if a := s.assignments[d.ID]; a != nil {
+			a.Status, a.UpdatedAt = d.Status, e.At
+			if d.Status == "queued" {
+				a.CancelRequested = false
 			}
 			if d.Note != nil {
-				t.Note = d.Note
+				a.Note = d.Note
 			}
 			if d.Result != nil {
-				t.Result = d.Result
+				a.Result = d.Result
 			}
-			if t.To != Owner && (t.Status == "failed" || t.Status == "waiting") {
-				text := t.Title
-				if t.Note != nil {
-					text = withDetail(text, *t.Note)
-				}
-				s.needs[d.ID] = Need{order: e.Seq, Kind: "task." + t.Status, ID: t.ID, From: t.To, Text: text, At: e.At}
+			s.track(a)
+			// Starting without a word is visible in assignment_get and not worth waking anyone.
+			if d.Note != nil || d.Status == "waiting" || Final(d.Status) || e.Actor == Owner {
+				to = slices.DeleteFunc([]string{a.From, a.To}, func(id string) bool { return id == e.Actor })
+				item.kind, item.assignment, item.content = "assignment_update", a, withDetail(d.Status, d.Note)
+			}
+			delete(s.needs, d.ID)
+			if a.From == Owner && (d.Status == "failed" || d.Status == "waiting") {
+				s.needs[d.ID] = Need{order: e.Seq, Kind: "assignment." + d.Status, ID: d.ID, From: a.To, Text: withDetail(a.Title, a.Note), At: e.At, AssignmentID: d.ID}
 			}
 		}
-	case "question.asked":
-		s.bump(d.ID)
-		s.Questions[d.ID] = &Question{ID: d.ID, From: e.Actor, TaskID: d.TaskID, Text: d.Text, Options: d.Options, AskedAt: e.At}
-		s.recentQuestions.add(s.Questions[d.ID], e.At, 50)
-		s.needs[d.ID] = Need{order: e.Seq, Kind: "question", ID: d.ID, From: e.Actor, Text: d.Text, At: e.At, TaskID: d.TaskID, Options: d.Options}
-	case "question.answered":
-		delete(s.needs, d.ID)
-		if q := s.Questions[d.ID]; q != nil {
-			to = q.From
-			it.Kind, it.QuestionID, it.Text, it.TaskID, it.Question = "answer", d.ID, d.Answer, q.TaskID, q.Text
-			a, at := d.Answer, e.At
-			q.Answer, q.AnsweredAt = &a, &at
+	case "assignment.cancel_requested":
+		if a := s.assignments[d.ID]; a != nil {
+			a.CancelRequested, a.UpdatedAt = true, e.At
+			s.recentAssignments.touch(a, 200)
+			to, item.kind, item.assignment, item.content = []string{a.To}, "cancel_request", a, withDetail("stop and set status to cancelled", d.Note)
 		}
 	case "approval.requested":
 		s.bump(d.ID)
-		s.Approvals[d.ID] = &Approval{ID: d.ID, From: e.Actor, TaskID: d.TaskID, Action: d.Action, Detail: d.Detail, RequestedAt: e.At, ExpiresAt: *d.ExpiresAt}
-		s.recentApprovals.add(s.Approvals[d.ID], e.At, 50)
-		s.needs[d.ID] = Need{order: e.Seq, Kind: "approval", ID: d.ID, From: e.Actor, Text: withDetail(d.Action, d.Detail), At: e.At, TaskID: d.TaskID}
+		p := &Approval{ID: d.ID, From: e.Actor, AssignmentID: d.AssignmentID, Action: d.Action, Detail: d.Detail, RequestedAt: e.At, ExpiresAt: *d.ExpiresAt}
+		s.approvals[d.ID] = p
+		s.recentApprovals.touch(p, 50)
+		s.needs[d.ID] = Need{order: e.Seq, Kind: "approval", ID: d.ID, From: e.Actor, Text: withDetail(d.Action, &d.Detail), At: e.At, AssignmentID: d.AssignmentID}
 	case "approval.decided":
 		delete(s.needs, d.ID)
-		if a := s.Approvals[d.ID]; a != nil {
-			at := e.At
-			to = a.From
-			it.Kind, it.ApprovalID, it.Text, it.TaskID, it.Action = "decision", d.ID, d.Decision, a.TaskID, a.Action
-			a.Decision, a.DecidedAt = d.Decision, &at
+		if p := s.approvals[d.ID]; p != nil {
+			p.Decision, p.DecidedAt = d.Decision, &e.At
+			to, item.kind, item.approval, item.content = []string{p.From}, "decision", p, d.Decision
 		}
-	case "notice.posted":
-		s.bump(d.ID)
-		s.Notices[d.ID] = &Notice{ID: d.ID, From: e.Actor, Title: d.Title, Body: d.Body, URL: d.URL, PostedAt: e.At}
-		s.recentNotices.add(s.Notices[d.ID], e.At, 50)
-		s.needs[d.ID] = Need{order: e.Seq, Kind: "notice", ID: d.ID, From: e.Actor, Text: d.Title, At: e.At}
-	case "notice.dismissed":
-		delete(s.needs, d.ID)
-		if n := s.Notices[d.ID]; n != nil {
-			n.Dismissed = true
-		}
-	case "message.sent":
-		if s.Residents[d.To] != nil {
-			to = d.To
-			it.Kind, it.TaskID, it.Text = "message", d.TaskID, d.Text
-		}
-		s.bump(d.ID)
-		s.Messages[d.ID] = &Message{ID: d.ID, From: e.Actor, To: d.To, Text: d.Text, TaskID: d.TaskID, At: e.At}
-		s.recentMessages.add(s.Messages[d.ID], e.At, 100)
 	case "inbox.acked":
-		for _, seq := range d.Seqs {
-			if i, ok := s.pending[e.Actor][seq]; ok {
-				s.inboxes[e.Actor][i].Acked = true
-				delete(s.pending[e.Actor], seq)
+		if box := s.inboxes[e.Actor]; box != nil {
+			for _, seq := range d.Seqs {
+				box.ack(seq)
 			}
 		}
 	case "wake.attempted":
-		if r := s.Residents[d.Resident]; r != nil {
-			r.LastWake = &WakeResult{At: e.At, OK: d.OK, Detail: d.Detail}
+		if a := s.agents[d.Agent]; a != nil {
+			a.LastWake = &WakeResult{At: e.At, OK: d.OK, Detail: d.Detail}
 		}
 	}
 
-	if to != "" {
-		s.inboxes[to] = append(s.inboxes[to], it)
-		if s.pending[to] == nil {
-			s.pending[to] = map[int64]int{}
+	var news []string
+	for _, id := range to {
+		if s.agents[id] == nil {
+			continue // the owner has needs instead of an inbox
 		}
-		s.pending[to][e.Seq] = len(s.inboxes[to]) - 1
+		box := s.inboxes[id]
+		if box == nil {
+			box = &inbox{}
+			s.inboxes[id] = box
+		}
+		box.add(item)
+		news = append(news, id)
 	}
-	return to
+	return news
 }
 
-// TaskRef lets a fresh agent session see which task a reply is about.
-type TaskRef struct {
-	ID     string  `json:"id"`
-	Title  string  `json:"title"`
-	Status string  `json:"status"`
-	Result *string `json:"result,omitempty"`
+// describe copies the set fields; readers hold copies of Agent, so maps are replaced, not edited.
+func (s *state) describe(a *Agent, d Data) {
+	a.Name = cmp.Or(d.Name, a.Name)
+	if d.Handle != "" {
+		if s.handles[a.Handle] == a.ID {
+			delete(s.handles, a.Handle)
+		}
+		a.Handle, a.at = d.Handle, "@"+d.Handle
+		s.handles[d.Handle] = a.ID
+	}
+	if d.Description != nil {
+		a.Description = *d.Description
+	}
+	if d.Capabilities != nil {
+		a.Capabilities = *d.Capabilities
+	}
+	if d.Contacts != nil {
+		contacts := map[string]string{}
+		maps.Copy(contacts, a.Contacts)
+		maps.Copy(contacts, d.Contacts)
+		maps.DeleteFunc(contacts, func(_, level string) bool { return level == "" })
+		a.Contacts = contacts
+	}
+	if d.Wake != nil {
+		a.Wake = *d.Wake
+		if d.wakeSecret != nil {
+			a.Wake.fill(*d.wakeSecret)
+		}
+	}
+	if d.TokenHash != "" {
+		delete(s.tokens, a.TokenHash)
+		s.tokens[d.TokenHash] = a.ID
+		a.TokenHash = d.TokenHash
+	}
 }
 
-// Item is one entry of a resident's inbox.
-type Item struct {
-	Seq        int64     `json:"seq"`
-	At         time.Time `json:"at"`
-	From       string    `json:"from"`
-	Kind       string    `json:"kind"`
-	TaskID     string    `json:"taskId,omitempty"`
-	Title      string    `json:"title,omitempty"`
-	Text       string    `json:"text"`
-	QuestionID string    `json:"questionId,omitempty"`
-	Question   string    `json:"question,omitempty"`
-	ApprovalID string    `json:"approvalId,omitempty"`
-	Action     string    `json:"action,omitempty"`
-	Task       *TaskRef  `json:"task,omitempty"`
-	Acked      bool      `json:"acked"`
+func (s *state) release(a *Agent) {
+	delete(s.tokens, a.TokenHash)
+	if s.handles[a.Handle] == a.ID {
+		delete(s.handles, a.Handle)
+	}
 }
 
-// Task visibility and status are evaluated at read time.
-func (s *State) attachTask(it *Item, resident string) {
-	if it.TaskID != "" {
-		t := s.Tasks[it.TaskID]
-		if !t.readableBy(resident) {
-			it.TaskID = ""
-		} else if it.Kind != "task" {
-			it.Task = &TaskRef{ID: t.ID, Title: t.Title, Status: t.Status, Result: t.Result}
+// track files an assignment under both participants while it is unfinished.
+func (s *state) track(a *Assignment) {
+	s.recentAssignments.touch(a, 200)
+	for _, id := range []string{a.From, a.To} {
+		switch {
+		case id == Owner:
+		case Final(a.Status):
+			delete(s.open[id], a.ID)
+		default:
+			if s.open[id] == nil {
+				s.open[id] = map[string]*Assignment{}
+			}
+			s.open[id][a.ID] = a
 		}
 	}
 }
 
-func (s *State) inbox(resident string, after int64, limit int) []Item {
-	items := s.inboxes[resident]
-	start := sort.Search(len(items), func(i int) bool { return items[i].Seq > after })
-	n := min(limit, len(items)-start)
-	if n <= 0 {
-		return nil
-	}
-	out := slices.Clone(items[start : start+n])
-	for i := range out {
-		s.attachTask(&out[i], resident)
-	}
-	return out
-}
-
-func (s *State) unacked(resident string) int {
-	return len(s.pending[resident])
-}
-
-// Need is something waiting on the owner.
-type Need struct {
-	Kind    string    `json:"kind"`
-	ID      string    `json:"id"`
-	From    string    `json:"from"`
-	Text    string    `json:"text"`
-	At      time.Time `json:"at"`
-	TaskID  string    `json:"taskId,omitempty"`
-	Options []string  `json:"options,omitempty"`
-	order   int64
-}
-
-func withDetail(text, detail string) string {
-	if detail != "" {
-		return text + ": " + detail
+func withDetail(text string, detail *string) string {
+	if detail != nil && *detail != "" {
+		return text + ": " + *detail
 	}
 	return text
 }
 
-func (s *State) pendingNeed(id string, now time.Time) (Need, bool) {
-	n, ok := s.needs[id]
-	return n, ok && (n.Kind != "approval" || s.Approvals[id].ExpiresAt.After(now))
+// ---- inboxes ----
+
+// entry is one delivery. It points at the one record it is about; content holds what only the
+// event knew.
+type entry struct {
+	seq                 int64
+	at                  time.Time
+	kind, from, content string
+	message             *Message
+	assignment          *Assignment
+	approval            *Approval
+	acked               bool
 }
 
-func (s *State) needsYou(now time.Time) []Need {
-	var out []Need
-	for id := range s.needs {
-		if n, ok := s.pendingNeed(id, now); ok {
-			out = append(out, n)
+// inbox keeps deliveries in log order, so a sequence number finds its place by binary search.
+type inbox struct {
+	entries []entry
+	unacked int
+	first   int // everything before it is acked
+}
+
+func (b *inbox) add(e entry) {
+	b.entries = append(b.entries, e)
+	b.unacked++
+}
+
+func (b *inbox) find(seq int64) (int, bool) {
+	return slices.BinarySearchFunc(b.entries, seq, func(e entry, seq int64) int { return cmp.Compare(e.seq, seq) })
+}
+
+func (b *inbox) pending(seq int64) bool {
+	i, ok := b.find(seq)
+	return ok && !b.entries[i].acked
+}
+
+func (b *inbox) ack(seq int64) {
+	if i, ok := b.find(seq); ok && !b.entries[i].acked {
+		b.entries[i].acked = true
+		b.unacked--
+	}
+	for b.first < len(b.entries) && b.entries[b.first].acked {
+		b.first++
+	}
+}
+
+// AssignmentRef lets a fresh agent session see which work an item is about.
+type AssignmentRef struct {
+	ID              string  `json:"id"`
+	Title           string  `json:"title"`
+	Status          string  `json:"status"`
+	CancelRequested bool    `json:"cancelRequested,omitempty"`
+	Result          *string `json:"result,omitempty"`
+}
+
+// Item is one inbox entry as its reader sees it. It never names a message's other recipients.
+type Item struct {
+	Seq          int64          `json:"seq"`
+	At           time.Time      `json:"at"`
+	Kind         string         `json:"kind"`
+	From         string         `json:"from"`
+	FromHandle   string         `json:"fromHandle"`
+	MessageID    string         `json:"messageId,omitempty"`
+	Title        string         `json:"title,omitempty"`
+	Content      string         `json:"content"`
+	Options      []string       `json:"options,omitempty"`
+	URL          string         `json:"url,omitempty"`
+	ReplyTo      string         `json:"replyTo,omitempty"`
+	InReplyTo    string         `json:"inReplyTo,omitempty"` // what the replied-to message said
+	AssignmentID string         `json:"assignmentId,omitempty"`
+	Assignment   *AssignmentRef `json:"assignment,omitempty"`
+	ApprovalID   string         `json:"approvalId,omitempty"`
+	Action       string         `json:"action,omitempty"`
+	Acked        bool           `json:"acked"`
+}
+
+// item renders a delivery with the current state of what it refers to.
+func (s *state) item(e *entry, reader string) Item {
+	it := Item{Seq: e.seq, At: e.at, Kind: e.kind, From: e.from, FromHandle: s.handleOf(e.from), Content: e.content, Acked: e.acked}
+	about := e.assignment
+	switch {
+	case e.kind == "assignment":
+		it.AssignmentID, it.Title, it.Content = about.ID, about.Title, about.Description
+		return it
+	case e.approval != nil:
+		it.ApprovalID, it.Action = e.approval.ID, e.approval.Action
+		if id := e.approval.AssignmentID; id != "" {
+			about = s.assignments[id]
+		}
+	case e.message != nil:
+		m := e.message
+		it.MessageID, it.Title, it.Content, it.Options, it.URL = m.ID, m.Title, m.Content, m.Options, m.URL
+		if m.ReplyTo != "" {
+			original := s.messages[m.ReplyTo]
+			it.ReplyTo, it.InReplyTo = original.ID, cmp.Or(original.Content, original.Title)
+		}
+		if m.AssignmentID != "" {
+			about = s.assignments[m.AssignmentID]
 		}
 	}
-	SortNeeds(out)
+	if about.readableBy(reader) {
+		it.AssignmentID = about.ID
+		it.Assignment = &AssignmentRef{ID: about.ID, Title: about.Title, Status: about.Status, CancelRequested: about.CancelRequested, Result: about.Result}
+	}
+	return it
+}
+
+// Page is part of an inbox. Cursor is where the next page starts.
+type Page struct {
+	Items   []Item `json:"items"`
+	Cursor  int64  `json:"cursor"`
+	HasMore bool   `json:"hasMore"`
+	Unacked int    `json:"unacked"`
+}
+
+// page returns up to limit items after a cursor, or the oldest unacknowledged ones without a cursor.
+func (s *state) page(reader string, after *int64, limit int) Page {
+	box := s.inboxes[reader]
+	if box == nil {
+		return Page{Items: []Item{}, Cursor: s.seq}
+	}
+	start := box.first
+	if after != nil {
+		start, _ = slices.BinarySearchFunc(box.entries, *after, func(e entry, after int64) int {
+			if e.seq <= after {
+				return -1
+			}
+			return 1
+		})
+	}
+	out := Page{Items: make([]Item, 0, min(limit, len(box.entries)-start)), Cursor: s.seq, Unacked: box.unacked}
+	for i := start; i < len(box.entries); i++ {
+		if after == nil && box.entries[i].acked {
+			continue
+		}
+		if len(out.Items) == limit {
+			out.HasMore, out.Cursor = true, out.Items[limit-1].Seq
+			break
+		}
+		out.Items = append(out.Items, s.item(&box.entries[i], reader))
+	}
 	return out
 }
 
-// SortNeeds orders by time, then by log order, so equal timestamps keep the order they happened in.
-func SortNeeds(n []Need) {
-	sort.SliceStable(n, func(i, j int) bool {
-		if !n[i].At.Equal(n[j].At) {
-			return n[i].At.Before(n[j].At)
-		}
-		return n[i].order < n[j].order
-	})
-}
-
-// Keep pointers so later answers, decisions and dismissals remain visible.
-type entry[T any] struct {
-	at    time.Time
-	value *T
-}
-
-type recent[T any] []entry[T]
-
-func (r *recent[T]) add(v *T, at time.Time, limit int) {
-	items := *r
-	i := sort.Search(len(items), func(i int) bool { return !items[i].at.After(at) })
-	if i < limit {
-		items = slices.Insert(items, i, entry[T]{at, v})
-		*r = items[:min(len(items), limit)]
+func (s *state) unacked(id string) int {
+	if box := s.inboxes[id]; box != nil {
+		return box.unacked
 	}
+	return 0
 }
 
-func (r recent[T]) values() []T {
+// ---- the owner's view ----
+
+// Need is something waiting on the owner.
+type Need struct {
+	Kind         string    `json:"kind"`
+	ID           string    `json:"id"`
+	From         string    `json:"from"`
+	Text         string    `json:"text"`
+	At           time.Time `json:"at"`
+	AssignmentID string    `json:"assignmentId,omitempty"`
+	Options      []string  `json:"options,omitempty"`
+	order        int64
+}
+
+func (s *state) needsYou(now time.Time) []Need {
+	out := []Need{}
+	for _, n := range s.needs {
+		if n.Kind != "approval" || s.approvals[n.ID].ExpiresAt.After(now) {
+			out = append(out, n)
+		}
+	}
+	slices.SortFunc(out, func(a, b Need) int { return cmp.Compare(a.order, b.order) })
+	return out
+}
+
+// recent holds the last changed records, newest last, by log order.
+type recent[T any] []*T
+
+func (r *recent[T]) touch(v *T, limit int) {
+	items := *r
+	for i := len(items) - 1; i >= 0; i-- {
+		if items[i] == v {
+			copy(items[i:], items[i+1:])
+			items[len(items)-1] = v
+			return
+		}
+	}
+	if len(items) == limit {
+		copy(items, items[1:])
+		items[limit-1] = v
+		return
+	}
+	*r = append(items, v)
+}
+
+func (r recent[T]) newestFirst() []T {
 	out := make([]T, len(r))
 	for i, v := range r {
-		out[i] = *v.value
+		out[len(r)-1-i] = *v
 	}
 	return out
 }

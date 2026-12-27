@@ -99,7 +99,7 @@ func TestOwnerTokenFormStaysAvailable(t *testing.T) {
 		t.Fatalf("form: %d %s", page.Code, body)
 	}
 	csrf := f.s.reqs[req.ID].csrf
-	form := url.Values{"request": {req.ID}, "csrf": {csrf}, "owner_token": {"owner"}, "resident": {"_new"}, "name": {"app"}, "action": {"approve"}}
+	form := url.Values{"request": {req.ID}, "csrf": {csrf}, "owner_token": {"owner"}, "agent": {"_new"}, "name": {"app"}, "action": {"approve"}}
 	r := httptest.NewRequest("POST", "https://hub.example/oauth/authorize", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
@@ -177,7 +177,7 @@ func TestRetryKeepsIdentityButClearsToken(t *testing.T) {
 	f.authorize(t)
 	req := onlyPending(t, f.s)
 	form := url.Values{"request": {req.ID}, "csrf": {f.s.reqs[req.ID].csrf}, "action": {"approve"},
-		"resident": {"_new"}, "name": {"Work & notes"}, "owner_token": {"wrong-token"}}
+		"agent": {"_new"}, "name": {"Work & notes"}, "owner_token": {"wrong-token"}}
 	r := httptest.NewRequest("POST", "/oauth/authorize", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()

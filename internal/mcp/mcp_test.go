@@ -30,7 +30,7 @@ func newHandler(t *testing.T) (*mcp.Handler, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, token, err := h.AddResident(hub.ResidentInput{Name: "agent"})
+	_, token, err := h.AddAgent(hub.AgentInput{Name: ptr("agent")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,12 +55,12 @@ func (b *gateBody) Read(p []byte) (int, error) {
 
 func (*gateBody) Close() error { return nil }
 
-func TestOldAuthenticatedRequestCannotUseReplacementResident(t *testing.T) {
-	for _, tool := range []string{"inbox", "message_owner"} {
+func TestOldAuthenticatedRequestCannotUseReplacementAgent(t *testing.T) {
+	for _, tool := range []string{"inbox", "send"} {
 		t.Run(tool, func(t *testing.T) {
 			h, token := newHandler(t)
 			body := &gateBody{
-				Reader:  strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + tool + `","arguments":{"text":"old request"}}}`),
+				Reader:  strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + tool + `","arguments":{"to":["@owner"],"type":"message","content":"old request"}}}`),
 				entered: make(chan struct{}), release: make(chan struct{}),
 			}
 			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
@@ -75,14 +75,14 @@ func TestOldAuthenticatedRequestCannotUseReplacementResident(t *testing.T) {
 			<-body.entered
 			original, _ := h.Hub.Authenticate(token)
 			defer func() { close(body.release); <-done }()
-			if err := h.Hub.RemoveResident(original.ID); err != nil {
+			if err := h.Hub.RemoveAgent(original.ID); err != nil {
 				t.Fatal(err)
 			}
-			replacement, _, err := h.Hub.AddResident(hub.ResidentInput{Name: "agent"})
+			replacement, _, err := h.Hub.AddAgent(hub.AgentInput{Name: ptr("agent")})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := h.Hub.MessageResident(replacement.ID, "replacement private message", ""); err != nil {
+			if _, err := h.Hub.Send(hub.Owner, hub.SendInput{To: []string{replacement.ID}, Content: "replacement private message"}); err != nil {
 				t.Fatal(err)
 			}
 			seq := h.Hub.Seq()
@@ -92,10 +92,10 @@ func TestOldAuthenticatedRequestCannotUseReplacementResident(t *testing.T) {
 				t.Errorf("status = %d, body = %s", rec.Code, rec.Body.String())
 			}
 			if strings.Contains(rec.Body.String(), "replacement private message") {
-				t.Error("old request read the replacement resident's inbox")
+				t.Error("old request read the replacement agent's inbox")
 			}
 			if h.Hub.Seq() != seq {
-				t.Error("old request committed a write as the replacement resident")
+				t.Error("old request committed a write as the replacement agent")
 			}
 		})
 	}
@@ -129,7 +129,7 @@ func TestEnvelopeValidation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, token := newHandler(t)
-			body := `{` + tc.fields + `"method":"tools/call","params":{"name":"message_owner","arguments":{"text":"envelope test"}}}`
+			body := `{` + tc.fields + `"method":"tools/call","params":{"name":"send","arguments":{"to":["@owner"],"type":"message","content":"envelope test"}}}`
 			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
 			req.Header.Set("Authorization", "Bearer "+token)
 			rec := httptest.NewRecorder()
@@ -163,14 +163,14 @@ func TestDebugLogShowsNegotiationButNotToolArguments(t *testing.T) {
 	for _, body := range []string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{"extensions":{"io.modelcontextprotocol/events":{}}},"clientInfo":{"name":"probe"}}}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"message_owner","arguments":{"text":"private words"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send","arguments":{"to":["@owner"],"type":"message","content":"private words"}}}`,
 	} {
 		r := httptest.NewRequest("POST", "/mcp", strings.NewReader(body))
 		r.Header.Set("Authorization", "Bearer "+token)
 		handler.ServeHTTP(httptest.NewRecorder(), r)
 	}
 	out := logs.String()
-	for _, want := range []string{"method=initialize", "protocolVersion=2026-07-28", "io.modelcontextprotocol/events", "method=notifications/initialized", "name=message_owner", "resident=agent"} {
+	for _, want := range []string{"method=initialize", "protocolVersion=2026-07-28", "io.modelcontextprotocol/events", "method=notifications/initialized", "name=send", "agent=agent"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("log lacks %q:\n%s", want, out)
 		}
@@ -205,3 +205,5 @@ func TestEventsAdvertisedWhereChatGPTAndTheSpecLook(t *testing.T) {
 		}
 	}
 }
+
+func ptr(s string) *string { return &s }

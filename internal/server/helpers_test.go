@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/progamesigner/heimdall/internal/hub"
 	"github.com/progamesigner/heimdall/internal/server"
 	"github.com/progamesigner/heimdall/internal/wake"
 )
@@ -177,13 +178,41 @@ func challengeEcho(g got) (int, any) {
 	return 200, map[string]any{}
 }
 
-func (h *harness) residentID(name string) string {
+func (h *harness) agentID(name string) string {
 	h.t.Helper()
-	for _, r := range h.Hub.Residents() {
+	for _, r := range h.Hub.Agents() {
 		if r.Name == name {
 			return r.ID
 		}
 	}
-	h.t.Fatalf("no resident named %q", name)
+	h.t.Fatalf("no agent named %q", name)
 	return ""
+}
+
+func addAgent(t *testing.T, h *harness, name string, wake *hub.Wake) string {
+	t.Helper()
+	_, token, err := h.Hub.AddAgent(hub.AgentInput{Name: &name, Wake: wake})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return token
+}
+
+// assign gives an agent work from the owner.
+func (h *harness) assign(name, title string) string {
+	h.t.Helper()
+	r, err := h.Hub.Send(hub.Owner, hub.SendInput{To: []string{h.agentID(name)}, Type: "assignment", Title: title})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return r.ID
+}
+
+func (h *harness) inbox(token string) []map[string]any {
+	h.t.Helper()
+	var out []map[string]any
+	for _, it := range structured(h.tool(token, "inbox", map[string]any{}))["items"].([]any) {
+		out = append(out, it.(map[string]any))
+	}
+	return out
 }

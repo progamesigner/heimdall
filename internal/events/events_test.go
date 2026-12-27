@@ -29,17 +29,17 @@ func newEvents(t *testing.T) *Events {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := h.AddResident(hub.ResidentInput{Name: "Dots"}); err != nil {
+	if _, _, err := h.AddAgent(hub.AgentInput{Name: ptr("Dots")}); err != nil {
 		t.Fatal(err)
 	}
 	return New(h, st.DB(), log, Options{AllowInsecure: true})
 }
 
-func TestSubscribeRefusesRemovedResidentAfterVerification(t *testing.T) {
+func TestSubscribeRefusesRemovedAgentAfterVerification(t *testing.T) {
 	for _, recreate := range []bool{false, true} {
 		t.Run(map[bool]string{false: "removed", true: "recreated"}[recreate], func(t *testing.T) {
 			ev := newEvents(t)
-			dots := ev.hub.Residents()[0].ID
+			dots := ev.hub.Agents()[0].ID
 			started, release := make(chan struct{}), make(chan struct{})
 			rx := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodPost {
@@ -70,10 +70,10 @@ func TestSubscribeRefusesRemovedResidentAfterVerification(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { _, err := ev.Subscribe(context.Background(), dots, p); done <- err }()
 			<-started
-			removeErr := ev.hub.RemoveResident(dots)
+			removeErr := ev.hub.RemoveAgent(dots)
 			var addErr error
 			if recreate {
-				_, _, addErr = ev.hub.AddResident(hub.ResidentInput{Name: "Dots"})
+				_, _, addErr = ev.hub.AddAgent(hub.AgentInput{Name: ptr("Dots")})
 			}
 			close(release)
 			err = <-done
@@ -81,24 +81,24 @@ func TestSubscribeRefusesRemovedResidentAfterVerification(t *testing.T) {
 				t.Fatalf("remove: %v; recreate: %v", removeErr, addErr)
 			}
 			if err == nil {
-				t.Error("verification succeeded after the resident was removed")
+				t.Error("verification succeeded after the agent was removed")
 			}
 			for _, table := range []string{"event_subs", "verified_callbacks"} {
 				var n int
-				if err := ev.db.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE resident = ?", dots).Scan(&n); err != nil {
+				if err := ev.db.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE agent = ?", dots).Scan(&n); err != nil {
 					t.Fatal(err)
 				}
 				if n != 0 {
-					t.Errorf("%s retained %d rows for the removed resident", table, n)
+					t.Errorf("%s retained %d rows for the removed agent", table, n)
 				}
 			}
 		})
 	}
 }
 
-func TestSubscribeKeepsLiveResidentAfterVerification(t *testing.T) {
+func TestSubscribeKeepsLiveAgentAfterVerification(t *testing.T) {
 	ev := newEvents(t)
-	dots := ev.hub.Residents()[0].ID
+	dots := ev.hub.Agents()[0].ID
 	started, release := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
 	rx := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -133,7 +133,7 @@ func TestSubscribeKeepsLiveResidentAfterVerification(t *testing.T) {
 	go func() { _, err := ev.Subscribe(context.Background(), dots, p); done <- err }()
 	<-started
 	name := "Updated"
-	_, updateErr := ev.hub.UpdateResident(dots, hub.ResidentPatch{Name: &name})
+	_, updateErr := ev.hub.UpdateAgent(dots, hub.AgentInput{Name: &name})
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -145,33 +145,33 @@ func TestSubscribeKeepsLiveResidentAfterVerification(t *testing.T) {
 		t.Fatal(err)
 	}
 	if calls.Load() != 1 || !ev.Subscribed(dots) {
-		t.Fatal("renewal did not reuse the live resident's verified callback")
+		t.Fatal("renewal did not reuse the live agent's verified callback")
 	}
-	if err := ev.hub.RemoveResident(dots); err != nil {
+	if err := ev.hub.RemoveAgent(dots); err != nil {
 		t.Fatal(err)
 	}
 	if ev.Subscribed(dots) {
-		t.Fatal("removed resident retained its subscription")
+		t.Fatal("removed agent retained its subscription")
 	}
-	replacement, _, err := ev.hub.AddResident(hub.ResidentInput{Name: "Dots"})
+	replacement, _, err := ev.hub.AddAgent(hub.AgentInput{Name: ptr("Dots")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if replacement.ID == dots {
-		t.Fatal("resident id reused")
+		t.Fatal("agent id reused")
 	}
 	dots = replacement.ID
 	if _, err := ev.Subscribe(context.Background(), dots, p); err != nil {
 		t.Fatal(err)
 	}
 	if calls.Load() != 2 || !ev.Subscribed(dots) {
-		t.Fatal("replacement resident did not verify its callback")
+		t.Fatal("replacement agent did not verify its callback")
 	}
 }
 
 func TestPollDoesNotSkipConcurrentMessages(t *testing.T) {
 	ev := newEvents(t)
-	dots := ev.hub.Residents()[0].ID
+	dots := ev.hub.Agents()[0].ID
 	// Exercise concurrent polling without syncing the WAL to disk after every message.
 	if _, err := ev.db.Exec("PRAGMA synchronous=NORMAL"); err != nil {
 		t.Fatal(err)
@@ -180,7 +180,7 @@ func TestPollDoesNotSkipConcurrentMessages(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		for range messages {
-			if _, err := ev.hub.MessageResident(dots, "message", ""); err != nil {
+			if _, err := ev.hub.Send(hub.Owner, hub.SendInput{To: []string{dots}, Content: "message"}); err != nil {
 				done <- err
 				return
 			}
@@ -221,7 +221,7 @@ func TestPollDoesNotSkipConcurrentMessages(t *testing.T) {
 
 func TestOldDeliveryCannotChangeSameNameReplacement(t *testing.T) {
 	ev := newEvents(t)
-	old := ev.hub.Residents()[0]
+	old := ev.hub.Agents()[0]
 	entered, release := make(chan struct{}), make(chan struct{})
 	rx := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
@@ -252,14 +252,14 @@ func TestOldDeliveryCannotChangeSameNameReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ev.hub.MessageResident(old.ID, "old", ""); err != nil {
+	if _, err := ev.hub.Send(hub.Owner, hub.SendInput{To: []string{old.ID}, Content: "old"}); err != nil {
 		t.Fatal(err)
 	}
 	<-entered
-	if err := ev.hub.RemoveResident(old.ID); err != nil {
+	if err := ev.hub.RemoveAgent(old.ID); err != nil {
 		t.Fatal(err)
 	}
-	next, _, err := ev.hub.AddResident(hub.ResidentInput{Name: old.Name})
+	next, _, err := ev.hub.AddAgent(hub.AgentInput{Name: ptr(old.Name)})
 	if err != nil || next.ID == old.ID {
 		t.Fatalf("replacement: %+v %v", next, err)
 	}
@@ -273,13 +273,15 @@ func TestOldDeliveryCannotChangeSameNameReplacement(t *testing.T) {
 	close(release)
 	released = true
 	ev.Settle()
-	current, err := ev.hub.Resident(next.ID)
+	current, err := ev.hub.Agent(next.ID)
 	if err != nil || current.LastWake != nil || !ev.Subscribed(next.ID) {
 		t.Fatalf("stale completion affected replacement: %+v %v", current, err)
 	}
-	ev.onNote(hub.Note{Recipient: old.ID, Item: &hub.Item{}})
+	ev.onNote(hub.Note{Recipient: old.ID, Item: hub.Item{}})
 	ev.Settle()
 	if !ev.Subscribed(next.ID) {
 		t.Fatal("old deferred note changed replacement subscription")
 	}
 }
+
+func ptr(s string) *string { return &s }

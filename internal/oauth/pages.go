@@ -9,14 +9,14 @@ import (
 )
 
 type pageData struct {
-	Title     string
-	Error     string
-	Name      string
-	Resident  string
-	Waiting   bool
-	Request   *Request
-	CSRF      string
-	Residents []hub.Resident
+	Title   string
+	Error   string
+	Name    string
+	Agent   string
+	Waiting bool
+	Request *Request
+	CSRF    string
+	Agents  []hub.Agent
 }
 
 //go:embed consent.html
@@ -42,9 +42,8 @@ func (s *Server) consentPage(w http.ResponseWriter, r *http.Request, status int,
 	if r.PostForm.Has("name") {
 		name = r.PostForm.Get("name")
 	}
-	residents := s.hub.Residents()
 	s.page(w, status, pageData{
 		Title: "Choose an identity", Error: errMsg, Request: req, CSRF: req.csrf,
-		Name: name, Resident: r.PostForm.Get("resident"), Residents: residents,
+		Name: name, Agent: r.PostForm.Get("agent"), Agents: s.hub.Agents(),
 	})
 }

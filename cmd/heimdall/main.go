@@ -3,6 +3,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -27,17 +29,24 @@ const usage = `usage:
   heimdall restore <file>
   heimdall owner-token
   heimdall state
-  heimdall resident add <name> [-kind grok_bot] [-wake '{"type":"webhook","url":"…","bearer":"…"}']
-  heimdall resident wake <id-or-name> '<wake json>'
-  heimdall resident token <id-or-name>
-  heimdall resident rm <id-or-name>
-  heimdall dispatch <id-or-name> <title> [-body text]
-  heimdall answer <Q-n> <answer>
+  heimdall agent add <name> [-handle muse] [-kind grok_bot] [-description text] [-wake '{"type":"webhook","url":"…"}']
+  heimdall agent set <agent> [-name text] [-handle muse] [-description text] [-wake '<wake json>']
+  heimdall agent allow <agent> <other> [-assign]    let one agent message, or also assign work to, another
+  heimdall agent disallow <agent> <other>
+  heimdall agent token <agent>
+  heimdall agent rm <agent>
+  heimdall send <agent>[,<agent>…] <text> [-type message|question|notice] [-title text]
+  heimdall assign <agent> <title> [-content text]
+  heimdall assignment <T-n> [queued|completed|cancelled] [-note text]
+  heimdall reply <message> <text>
+  heimdall dismiss <message>
   heimdall decide <A-n> approve|deny
   heimdall connections
-  heimdall connect approve <request> [-resident id-or-name | -name name]
+  heimdall connect approve <request> [-agent agent | -name name]
   heimdall connect deny <request>
   heimdall connect revoke <grant>
+
+<agent> is an @handle or an ID.
 
 Environment: HEIMDALL_DATA (default ~/.local/state/heimdall), HEIMDALL_OWNER_URL (default http://127.0.0.1:7842),
 HEIMDALL_OWNER_TOKEN, HEIMDALL_PUBLIC_URL, HEIMDALL_LOG_LEVEL (debug logs each MCP method).`
@@ -89,25 +98,47 @@ func run(args []string) error {
 		return err
 	case "state":
 		return call("GET", "/api/state", nil)
-	case "resident":
-		return resident(rest)
-	case "dispatch":
-		fs := flag.NewFlagSet("dispatch", flag.ContinueOnError)
-		body := fs.String("body", "", "task body")
+	case "agent":
+		return agent(rest)
+	case "send":
+		fs := flag.NewFlagSet("send", flag.ContinueOnError)
+		typ := fs.String("type", "message", "message, question or notice")
+		title := fs.String("title", "", "title; a notice needs one")
 		pos, err := parse(fs, rest, 2)
 		if err != nil {
 			return err
 		}
-		id, err := resolveResident(pos[0])
+		return call("POST", "/api/messages", map[string]any{"to": strings.Split(pos[0], ","), "type": *typ, "title": *title, "content": pos[1]})
+	case "assign":
+		fs := flag.NewFlagSet("assign", flag.ContinueOnError)
+		content := fs.String("content", "", "what to do, in full")
+		pos, err := parse(fs, rest, 2)
 		if err != nil {
 			return err
 		}
-		return call("POST", "/api/tasks", map[string]string{"to": id, "title": pos[1], "body": *body})
-	case "answer":
-		if len(rest) < 2 {
-			return errors.New("answer <Q-n> <answer>")
+		return call("POST", "/api/messages", map[string]any{"to": pos[:1], "type": "assignment", "title": pos[1], "content": *content})
+	case "assignment":
+		fs := flag.NewFlagSet("assignment", flag.ContinueOnError)
+		note := fs.String("note", "", "why")
+		pos, err := parse(fs, rest, 1)
+		if err != nil {
+			return err
 		}
-		return call("POST", "/api/questions/"+rest[0]+"/answer", map[string]string{"answer": strings.Join(rest[1:], " ")})
+		path := "/api/assignments/" + url.PathEscape(pos[0])
+		if len(pos) == 1 {
+			return call("GET", path, nil)
+		}
+		return call("PATCH", path, map[string]string{"status": pos[1], "note": *note})
+	case "reply":
+		if len(rest) < 2 {
+			return errors.New("reply <message> <text>")
+		}
+		return call("POST", "/api/messages/"+url.PathEscape(rest[0])+"/reply", map[string]string{"content": strings.Join(rest[1:], " ")})
+	case "dismiss":
+		if len(rest) != 1 {
+			return errors.New("dismiss <message>")
+		}
+		return call("POST", "/api/messages/"+url.PathEscape(rest[0])+"/dismiss", nil)
 	case "decide":
 		if len(rest) != 2 {
 			return errors.New("decide <A-n> approve|deny")
@@ -117,9 +148,11 @@ func run(args []string) error {
 		return call("GET", "/api/connections", nil)
 	case "connect":
 		return connect(rest)
+	case "help", "-h", "--help":
+		fmt.Println(usage)
+		return nil
 	}
-	fmt.Println(usage)
-	return nil
+	return fmt.Errorf("unknown command %q\n%s", cmd, usage)
 }
 
 // parse reads flags given anywhere among the positional arguments.
@@ -169,57 +202,60 @@ func serve(args []string) error {
 	return s.Close()
 }
 
-func resident(args []string) error {
-	if len(args) == 0 {
-		return errors.New("resident add|wake|token|rm")
+func agent(args []string) error {
+	if len(args) < 2 {
+		return errors.New("agent add|set|allow|disallow|token|rm <agent>")
 	}
-	if args[0] != "add" && len(args) >= 2 {
-		id, err := resolveResident(args[1])
+	cmd, rest := args[0], args[1:]
+	path := "/api/agents/" + url.PathEscape(rest[0])
+	switch cmd {
+	case "add", "set":
+		fs := flag.NewFlagSet("agent "+cmd, flag.ContinueOnError)
+		for _, name := range []string{"handle", "description", "wake", map[string]string{"add": "kind", "set": "name"}[cmd]} {
+			fs.String(name, "", "")
+		}
+		pos, err := parse(fs, rest, 1)
 		if err != nil {
 			return err
 		}
-		args = append([]string(nil), args...)
-		args[1] = id
-	}
-	switch args[0] {
-	case "add":
-		fs := flag.NewFlagSet("resident add", flag.ContinueOnError)
-		kind := fs.String("kind", "", "what the assistant is, e.g. grok_bot")
-		wake := fs.String("wake", "", "wake config as JSON")
-		pos, err := parse(fs, args[1:], 1)
-		if err != nil {
-			return err
-		}
-		in := map[string]any{"name": pos[0], "kind": *kind}
-		if *wake != "" {
-			var w any
-			if err := json.Unmarshal([]byte(*wake), &w); err != nil {
-				return fmt.Errorf("-wake: %w", err)
+		in := map[string]any{}
+		fs.Visit(func(f *flag.Flag) {
+			in[f.Name] = f.Value.String()
+			if f.Name == "wake" {
+				in["wake"] = json.RawMessage(f.Value.String())
+				if !json.Valid([]byte(f.Value.String())) {
+					err = errors.New("-wake is not valid JSON")
+				}
 			}
-			in["wake"] = w
-		}
-		return call("POST", "/api/residents", in)
-	case "wake":
-		if len(args) != 3 {
-			return errors.New("resident wake <id-or-name> '<wake json>'")
-		}
-		var w any
-		if err := json.Unmarshal([]byte(args[2]), &w); err != nil {
+		})
+		if err != nil {
 			return err
 		}
-		return call("PATCH", "/api/residents/"+args[1], map[string]any{"wake": w})
+		if cmd == "set" {
+			return call("PATCH", "/api/agents/"+url.PathEscape(pos[0]), in)
+		}
+		in["name"] = pos[0]
+		return call("POST", "/api/agents", in)
+	case "allow", "disallow":
+		fs := flag.NewFlagSet("agent "+cmd, flag.ContinueOnError)
+		assign := fs.Bool("assign", false, "also allow assigning work")
+		pos, err := parse(fs, rest, 2)
+		if err != nil {
+			return err
+		}
+		level := "message"
+		if cmd == "disallow" {
+			level = ""
+		} else if *assign {
+			level = "assign"
+		}
+		return call("PATCH", "/api/agents/"+url.PathEscape(pos[0]), map[string]any{"contacts": map[string]string{pos[1]: level}})
 	case "token":
-		if len(args) != 2 {
-			return errors.New("resident token <id-or-name>")
-		}
-		return call("POST", "/api/residents/"+args[1]+"/token", nil)
+		return call("POST", path+"/token", nil)
 	case "rm":
-		if len(args) != 2 {
-			return errors.New("resident rm <id-or-name>")
-		}
-		return call("DELETE", "/api/residents/"+args[1], nil)
+		return call("DELETE", path, nil)
 	}
-	return errors.New("resident add|wake|token|rm")
+	return errors.New("agent add|set|allow|disallow|token|rm <agent>")
 }
 
 func connect(args []string) error {
@@ -229,20 +265,13 @@ func connect(args []string) error {
 	switch args[0] {
 	case "approve":
 		fs := flag.NewFlagSet("connect approve", flag.ContinueOnError)
-		res := fs.String("resident", "", "act as this existing resident")
-		name := fs.String("name", "", "name of a new resident (default: the client's name)")
+		as := fs.String("agent", "", "act as this existing agent")
+		name := fs.String("name", "", "name of a new agent (default: the client's name)")
 		pos, err := parse(fs, args[1:], 1)
 		if err != nil {
 			return err
 		}
-		if *res != "" {
-			id, err := resolveResident(*res)
-			if err != nil {
-				return err
-			}
-			*res = id
-		}
-		return call("POST", "/api/connections/requests/"+pos[0]+"/approve", map[string]string{"resident": *res, "name": *name})
+		return call("POST", "/api/connections/requests/"+pos[0]+"/approve", map[string]string{"agent": *as, "name": *name})
 	case "deny":
 		return call("POST", "/api/connections/requests/"+args[1]+"/deny", nil)
 	case "revoke":
@@ -304,7 +333,7 @@ func call(method, path string, in any) error {
 			}
 		}
 		var state struct {
-			ResidentNames map[string]string `json:"residentNames"`
+			AgentNames map[string]string `json:"agentNames"`
 		}
 		if err := json.Unmarshal(stateRaw, &state); err != nil {
 			return err
@@ -315,7 +344,7 @@ func call(method, path string, in any) error {
 		if err := decoder.Decode(&out); err != nil {
 			return err
 		}
-		addResidentNames(out, state.ResidentNames)
+		addNames(out, state.AgentNames)
 		raw, err = json.MarshalIndent(out, "", "  ")
 		if err != nil {
 			return err
@@ -325,59 +354,31 @@ func call(method, path string, in any) error {
 	return nil
 }
 
-func addResidentNames(value any, names map[string]string) {
+// addNames puts a name next to each agent ID, so people can read the output.
+func addNames(value any, names map[string]string) {
 	switch v := value.(type) {
 	case []any:
 		for _, item := range v {
-			addResidentNames(item, names)
+			addNames(item, names)
 		}
 	case map[string]any:
-		for _, field := range []string{"from", "to", "resident"} {
-			if id, ok := v[field].(string); ok {
-				if name, ok := names[id]; ok {
+		for _, field := range []string{"from", "to", "agent"} {
+			switch ref := v[field].(type) {
+			case string:
+				if name, ok := names[ref]; ok {
 					v[field+"Name"] = name
 				}
+			case []any:
+				var list []string
+				for _, id := range ref {
+					id, _ := id.(string)
+					list = append(list, cmp.Or(names[id], id))
+				}
+				v[field+"Name"] = strings.Join(list, ", ")
 			}
 		}
 		for _, item := range v {
-			addResidentNames(item, names)
+			addNames(item, names)
 		}
 	}
-}
-
-func resolveResident(value string) (string, error) {
-	raw, err := request("GET", "/api/state", nil)
-	if err != nil {
-		return "", err
-	}
-	var state struct {
-		ResidentNames map[string]string `json:"residentNames"`
-		Residents     []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"residents"`
-	}
-	if err := json.Unmarshal(raw, &state); err != nil {
-		return "", err
-	}
-	var matches, available []string
-	for _, r := range state.Residents {
-		if r.ID == value {
-			return r.ID, nil
-		}
-		available = append(available, fmt.Sprintf("%s (%s)", r.Name, r.ID))
-		if r.Name == value {
-			matches = append(matches, r.ID)
-		}
-	}
-	if _, known := state.ResidentNames[value]; known {
-		return "", fmt.Errorf("resident id %q was removed; use an active resident id", value)
-	}
-	if len(matches) == 1 {
-		return matches[0], nil
-	}
-	if len(matches) > 1 {
-		return "", fmt.Errorf("resident name %q matches: %s; use an id", value, strings.Join(matches, ", "))
-	}
-	return "", fmt.Errorf("no resident %q; active residents: %s", value, strings.Join(available, ", "))
 }

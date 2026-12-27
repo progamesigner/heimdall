@@ -1,6 +1,6 @@
 // Package oauth makes the hub its own OAuth 2.1 authorization server, as the MCP
 // authorization spec (2026-07-28) describes, for clients that only connect with OAuth
-// (ChatGPT, Gemini, Muse). The owner approves every connection and picks the resident
+// (ChatGPT, Gemini, Muse). The owner approves every connection and picks the agent
 // it acts as. Clients register by Client ID Metadata Document or dynamic registration.
 package oauth
 
@@ -204,26 +204,18 @@ func (s *Server) Challenge(w http.ResponseWriter, r *http.Request, invalid bool)
 	writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_token"})
 }
 
-// Authenticate maps an OAuth access token to its resident, if it was issued for this resource.
-func (s *Server) Authenticate(r *http.Request, token string) (hub.Resident, bool) {
-	var resident, resource string
+// Authenticate maps an OAuth access token to its agent, if it was issued for this resource.
+func (s *Server) Authenticate(r *http.Request, token string) (hub.Agent, bool) {
+	var id, resource string
 	var expires int64
-	var revoked sql.NullInt64
-	err := s.db.QueryRowContext(r.Context(), `SELECT g.resident, g.resource, t.expires_ms, g.revoked_ms FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id WHERE t.hash = ? AND t.kind = 'access'`,
-		hash(token)).Scan(&resident, &resource, &expires, &revoked)
-	if err != nil || revoked.Valid || s.now().UnixMilli() >= expires || resource != s.Resource(r) {
-		return hub.Resident{}, false
+	err := s.db.QueryRowContext(r.Context(), `SELECT g.agent, g.resource, t.expires_ms FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id WHERE t.hash = ? AND t.kind = 'access' AND g.revoked_ms IS NULL`,
+		hash(token)).Scan(&id, &resource, &expires)
+	if err != nil || s.now().UnixMilli() >= expires || resource != s.Resource(r) {
+		return hub.Agent{}, false
 	}
-	res, err := s.hub.Resident(resident)
-	if err != nil {
-		return hub.Resident{}, false
-	}
-	err = s.hub.WithLiveResident(res, func() error {
-		var valid int
-		return s.db.QueryRowContext(r.Context(), `SELECT 1 FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id WHERE t.hash = ? AND t.kind = 'access' AND g.resident = ? AND g.resource = ? AND t.expires_ms > ? AND g.revoked_ms IS NULL`,
-			hash(token), res.ID, resource, s.now().UnixMilli()).Scan(&valid)
-	})
-	return res, err == nil
+	// Agent IDs are never reused, so a removed agent's token cannot reach its successor.
+	agent, err := s.hub.Agent(id)
+	return agent, err == nil
 }
 
 // ---- client registration ----
@@ -527,37 +519,38 @@ func (s *Server) Pending() []Request {
 	return out
 }
 
-// Approve lets the request's client act as a resident: an existing one (resident) or a new one (name).
-func (s *Server) Approve(id, resident, name string) error {
+// Approve lets the request's client act as an agent: an existing one (ID or handle), or a new
+// one called name when agent is empty.
+func (s *Server) Approve(id, agent, name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	req := s.reqs[id]
 	if req == nil || req.Status != "pending" || s.now().After(req.Expires) {
 		return &hub.Error{Code: "not_found", Message: "no pending connection " + id}
 	}
-	var res hub.Resident
+	var as hub.Agent
 	var err error
-	if resident == "" {
+	if agent == "" {
 		if name == "" {
 			name = req.ClientName
 		}
-		res, _, err = s.hub.AddResident(hub.ResidentInput{Name: name, Kind: "oauth"})
+		as, _, err = s.hub.AddAgent(hub.AgentInput{Name: &name, Kind: "oauth"})
 	} else {
-		res, err = s.hub.Resident(resident)
+		as, err = s.hub.Agent(agent)
 	}
 	if err != nil {
 		return err
 	}
 	grant := random("gr_", 12)
 	created := s.now().UnixMilli()
-	if err := s.hub.WithLiveResident(res, func() error {
-		_, err := s.db.Exec(`INSERT INTO oauth_grants (id, client_id, client_name, redirect_host, resident, resource, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			grant, req.ClientID, req.ClientName, req.RedirectHost, res.ID, req.resource, created)
+	if err := s.hub.WhileLive(as.ID, func() error {
+		_, err := s.db.Exec(`INSERT INTO oauth_grants (id, client_id, client_name, redirect_host, agent, resource, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			grant, req.ClientID, req.ClientName, req.RedirectHost, as.ID, req.resource, created)
 		return err
 	}); err != nil {
-		if resident == "" {
-			if cleanupErr := s.hub.RemoveLiveResident(res); cleanupErr != nil && !hub.IsCode(cleanupErr, "not_found") {
-				return errors.Join(err, fmt.Errorf("remove new resident: %w", cleanupErr))
+		if agent == "" {
+			if cleanupErr := s.hub.RemoveAgent(as.ID); cleanupErr != nil && !hub.IsCode(cleanupErr, "not_found") {
+				return errors.Join(err, fmt.Errorf("remove new agent: %w", cleanupErr))
 			}
 		}
 		return err
@@ -640,11 +633,11 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 		s.consentPage(w, r, http.StatusUnauthorized, &snapshot, "Incorrect owner token. Check the token on the machine running Heimdall and try again.")
 		return
 	}
-	resident, name := r.PostForm.Get("resident"), ""
-	if resident == "" || resident == "_new" {
-		resident, name = "", strings.TrimSpace(r.PostForm.Get("name"))
+	agent, name := r.PostForm.Get("agent"), ""
+	if agent == "" || agent == "_new" {
+		agent, name = "", strings.TrimSpace(r.PostForm.Get("name"))
 	}
-	if err := s.Approve(id, resident, name); err != nil {
+	if err := s.Approve(id, agent, name); err != nil {
 		s.consentPage(w, r, http.StatusBadRequest, &snapshot, err.Error())
 		return
 	}
@@ -821,13 +814,13 @@ type Grant struct {
 	ClientID     string     `json:"clientId"`
 	ClientName   string     `json:"clientName"`
 	RedirectHost string     `json:"redirectHost"`
-	Resident     string     `json:"resident"`
+	Agent        string     `json:"agent"`
 	Created      time.Time  `json:"created"`
 	Revoked      *time.Time `json:"revoked,omitempty"`
 }
 
 func (s *Server) Grants() ([]Grant, error) {
-	rows, err := s.db.Query(`SELECT id, client_id, client_name, redirect_host, resident, created_ms, revoked_ms FROM oauth_grants ORDER BY created_ms DESC`)
+	rows, err := s.db.Query(`SELECT id, client_id, client_name, redirect_host, agent, created_ms, revoked_ms FROM oauth_grants ORDER BY created_ms DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -837,7 +830,7 @@ func (s *Server) Grants() ([]Grant, error) {
 		var g Grant
 		var created int64
 		var revoked sql.NullInt64
-		if err := rows.Scan(&g.ID, &g.ClientID, &g.ClientName, &g.RedirectHost, &g.Resident, &created, &revoked); err != nil {
+		if err := rows.Scan(&g.ID, &g.ClientID, &g.ClientName, &g.RedirectHost, &g.Agent, &created, &revoked); err != nil {
 			return nil, err
 		}
 		g.Created = time.UnixMilli(created).UTC()

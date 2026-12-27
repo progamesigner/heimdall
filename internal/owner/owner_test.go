@@ -16,18 +16,18 @@ import (
 func TestPublicOldSnapshotDoesNotUseSameNameReplacement(t *testing.T) {
 	api, st := newAPI(t)
 	h := api.Hub
-	old, _, err := h.AddResident(hub.ResidentInput{Name: "Same"})
+	old, _, err := h.AddAgent(hub.AgentInput{Name: ptr("Same")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.RemoveResident(old.ID); err != nil {
+	if err := h.RemoveAgent(old.ID); err != nil {
 		t.Fatal(err)
 	}
-	next, _, err := h.AddResident(hub.ResidentInput{Name: "Same"})
+	next, _, err := h.AddAgent(hub.AgentInput{Name: ptr("Same")})
 	if err != nil || next.ID == old.ID {
 		t.Fatalf("replacement: %+v %v", next, err)
 	}
-	if _, err := h.MessageResident(next.ID, "new private message", ""); err != nil {
+	if _, err := h.Send(hub.Owner, hub.SendInput{To: []string{next.ID}, Content: "new private message"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.DB().Exec("INSERT INTO event_subs VALUES (?, ?, ?, ?, ?, ?)", "new-sub", next.ID, events.EventName, "https://example.com", "secret", time.Now().Add(time.Hour).UnixMilli()); err != nil {
@@ -62,7 +62,7 @@ func newAPI(t testing.TB) (*API, *store.Store) {
 func BenchmarkOwnerSnapshot(b *testing.B) {
 	api, st := newAPI(b)
 	for i := range 100 {
-		r, _, err := api.Hub.AddResident(hub.ResidentInput{Name: "Assistant"})
+		r, _, err := api.Hub.AddAgent(hub.AgentInput{Name: ptr("Assistant")})
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -75,13 +75,13 @@ func BenchmarkOwnerSnapshot(b *testing.B) {
 	for b.Loop() {
 		s := api.Snapshot()
 		n := 0
-		for _, r := range s.Residents {
+		for _, r := range s.Agents {
 			if r.Subscribed {
 				n++
 			}
 		}
-		if len(s.Residents) != 100 || n != 1 {
-			b.Fatal(len(s.Residents), n)
+		if len(s.Agents) != 100 || n != 1 {
+			b.Fatal(len(s.Agents), n)
 		}
 	}
 }
@@ -89,7 +89,7 @@ func BenchmarkOwnerSnapshot(b *testing.B) {
 func TestSnapshotSubscriptionExpiry(t *testing.T) {
 	api, st := newAPI(t)
 	for _, name := range []string{"expired", "active"} {
-		r, _, err := api.Hub.AddResident(hub.ResidentInput{Name: name})
+		r, _, err := api.Hub.AddAgent(hub.AgentInput{Name: ptr(name)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -102,12 +102,14 @@ func TestSnapshotSubscriptionExpiry(t *testing.T) {
 		}
 	}
 	s := api.Snapshot()
-	if len(s.Residents) != 2 {
-		t.Fatal(s.Residents)
+	if len(s.Agents) != 2 {
+		t.Fatal(s.Agents)
 	}
-	for _, r := range s.Residents {
+	for _, r := range s.Agents {
 		if r.Subscribed != (r.Name == "active") {
 			t.Errorf("%s subscribed=%v", r.Name, r.Subscribed)
 		}
 	}
 }
+
+func ptr(s string) *string { return &s }

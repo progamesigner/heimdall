@@ -4,21 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
-	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/progamesigner/heimdall/internal/hub"
+	"github.com/progamesigner/heimdall/internal/server"
 )
-
-func addResident(t *testing.T, h *harness, name string, wake *hub.Wake) string {
-	t.Helper()
-	_, token, err := h.Hub.AddResident(hub.ResidentInput{Name: name, Wake: wake})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return token
-}
 
 func errCode(r rpcResult) float64 {
 	e, _ := r.Body["error"].(map[string]any)
@@ -28,7 +18,7 @@ func errCode(r rpcResult) float64 {
 
 func TestAuthTransportAndVersions(t *testing.T) {
 	h := start(t)
-	token := addResident(t, h, "grok", nil)
+	token := addAgent(t, h, "grok", nil)
 	if r := h.rpc("", "tools/list", nil); r.Status != 401 || !strings.Contains(r.Header.Get("WWW-Authenticate"), "resource_metadata=") {
 		t.Fatalf("no token: %d %q", r.Status, r.Header.Get("WWW-Authenticate"))
 	}
@@ -72,7 +62,7 @@ func TestAuthTransportAndVersions(t *testing.T) {
 
 func TestTokenInPathForNoAuthClients(t *testing.T) {
 	h := start(t)
-	token := addResident(t, h, "dots", nil)
+	token := addAgent(t, h, "dots", nil)
 	call := func(path string) (int, map[string]any) {
 		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"whoami","arguments":{}}}`
 		res, err := http.Post(h.PublicURL+path, "application/json", strings.NewReader(body))
@@ -85,7 +75,7 @@ func TestTokenInPathForNoAuthClients(t *testing.T) {
 		return res.StatusCode, out
 	}
 	status, out := call("/mcp/" + token)
-	if status != 200 || out["result"].(map[string]any)["structuredContent"].(map[string]any)["id"] != h.residentID("dots") {
+	if status != 200 || out["result"].(map[string]any)["structuredContent"].(map[string]any)["id"] != h.agentID("dots") {
 		t.Fatal(status, out)
 	}
 	if s, _ := call("/mcp/hr_wrong"); s != 401 {
@@ -96,93 +86,88 @@ func TestTokenInPathForNoAuthClients(t *testing.T) {
 	}
 }
 
-func TestResidentWorksATaskThroughTools(t *testing.T) {
-	h := start(t)
-	token := addResident(t, h, "grok", nil)
-	var names []string
-	for _, tl := range h.rpc(token, "tools/list", nil).Body["result"].(map[string]any)["tools"].([]any) {
-		names = append(names, tl.(map[string]any)["name"].(string))
+// The acceptance flow. Protects delivery between agents end to end: B is away when A writes,
+// the hub restarts, and the answer still finds A, matched to its question.
+func TestMessageWaitsForAnOfflineAgentAndTheReplyComesBack(t *testing.T) {
+	dir := t.TempDir()
+	same := func(c *server.Config) { c.DataDir = dir }
+	h := start(t, same)
+	a, b, c := addAgent(t, h, "a", nil), addAgent(t, h, "b", nil), addAgent(t, h, "c", nil)
+	if status, out := h.owner("PATCH", "/api/agents/@a", map[string]any{"contacts": map[string]string{"@b": "message"}}); status != 200 {
+		t.Fatal(status, out)
 	}
-	want := []string{"inbox", "ack", "task_update", "ask_owner", "request_approval", "post_notice", "message_owner", "task_get", "whoami"}
-	if !reflect.DeepEqual(names, want) {
-		t.Fatal(names)
+	peers := structured(h.tool(a, "agents", map[string]any{}))["agents"].([]any)
+	if len(peers) != 2 || peers[1].(map[string]any)["handle"] != "@b" {
+		t.Fatal(peers)
 	}
-	task, _ := h.Hub.Dispatch(hub.DispatchInput{To: h.residentID("grok"), Title: "Draft a reply", Body: "to Alice"})
-	inbox := structured(h.tool(token, "inbox", map[string]any{}))
-	item := inbox["items"].([]any)[0].(map[string]any)
-	if item["taskId"] != task.ID {
-		t.Fatal(item)
-	}
-	h.tool(token, "ack", map[string]any{"seqs": []any{item["seq"]}})
-	h.tool(token, "task_update", map[string]any{"taskId": task.ID, "status": "running"})
-	q := structured(h.tool(token, "ask_owner", map[string]any{"text": "Formal tone?", "options": []string{"formal", "casual"}, "taskId": task.ID}))
-	if _, err := h.Hub.AnswerQuestion(q["id"].(string), "casual"); err != nil {
+	sent := structured(h.tool(a, "send", map[string]any{"to": []string{"@b"}, "type": "question", "content": "Is the build green?", "idempotencyKey": "k"}))
+	if err := h.Close(); err != nil {
 		t.Fatal(err)
 	}
-	next := structured(h.tool(token, "inbox", map[string]any{"cursor": inbox["cursor"]}))
-	ans := next["items"].([]any)[0].(map[string]any)
-	if ans["kind"] != "answer" || ans["text"] != "casual" {
-		t.Fatal(ans)
+
+	h = start(t, same)
+	again := structured(h.tool(a, "send", map[string]any{"to": []string{"@b"}, "type": "question", "content": "Is the build green?", "idempotencyKey": "k"}))
+	if again["id"] != sent["id"] || again["replayed"] != true {
+		t.Fatal("retry after the restart sent a second message", again)
 	}
-	ap := structured(h.tool(token, "request_approval", map[string]any{"action": "send reply to Alice", "taskId": task.ID}))
-	if n := h.Hub.NeedsYou(timeNow()); n[0].ID != ap["id"] {
-		t.Fatal(n)
+	items := h.inbox(b)
+	if len(items) != 1 || items[0]["messageId"] != sent["id"] || items[0]["fromHandle"] != "@a" {
+		t.Fatal(items)
 	}
-	h.tool(token, "task_update", map[string]any{"taskId": task.ID, "status": "completed", "result": "sent"})
-	if got, _ := h.Hub.Task(task.ID); got.Status != "completed" {
-		t.Fatal(got)
+	h.tool(b, "ack", map[string]any{"seqs": []any{items[0]["seq"]}})
+	h.tool(b, "reply", map[string]any{"messageId": sent["id"], "content": "Yes"})
+	if len(h.inbox(b)) != 0 {
+		t.Fatal("acknowledged item came back")
 	}
-	errRes := h.tool(token, "task_update", map[string]any{"taskId": task.ID, "status": "running"})
-	if errRes["isError"] != true || !strings.Contains(errRes["content"].([]any)[0].(map[string]any)["text"].(string), "conflict") {
-		t.Fatal(errRes)
+	reply := h.inbox(a)
+	if len(reply) != 1 || reply[0]["replyTo"] != sent["id"] || reply[0]["content"] != "Yes" || reply[0]["inReplyTo"] != "Is the build green?" {
+		t.Fatal(reply)
 	}
-	if who := structured(h.tool(token, "whoami", map[string]any{})); who["id"] != h.residentID("grok") {
-		t.Fatal(who)
+	if len(h.inbox(c)) != 0 || h.tool(c, "reply", map[string]any{"messageId": sent["id"], "content": "x"})["isError"] != true {
+		t.Fatal("a bystander saw or joined the exchange")
 	}
 }
 
-func TestFreshSessionRecoversTaskContext(t *testing.T) {
-	h := start(t)
-	token := addResident(t, h, "grok", nil)
-	task, _ := h.Hub.Dispatch(hub.DispatchInput{To: h.residentID("grok"), Title: "Write a haiku"})
-	h.tool(token, "task_update", map[string]any{"taskId": task.ID, "status": "completed", "result": "Black wings turn home"})
-	q := structured(h.tool(token, "ask_owner", map[string]any{"text": "Post it?", "options": []string{"yes", "no"}, "taskId": task.ID}))
-	_, _ = h.Hub.AnswerQuestion(q["id"].(string), "yes")
-	var answer map[string]any
-	for _, it := range structured(h.tool(token, "inbox", map[string]any{}))["items"].([]any) {
-		if m := it.(map[string]any); m["kind"] == "answer" {
-			answer = m
-		}
+// Protects delegation end to end: the result reaches whoever gave the work, across a restart.
+func TestAssignmentRunsToItsResult(t *testing.T) {
+	dir := t.TempDir()
+	same := func(c *server.Config) { c.DataDir = dir }
+	h := start(t, same)
+	a, b, c := addAgent(t, h, "a", nil), addAgent(t, h, "b", nil), addAgent(t, h, "c", nil)
+	h.owner("PATCH", "/api/agents/@a", map[string]any{"contacts": map[string]string{"@b": "assign"}})
+	id := structured(h.tool(a, "send", map[string]any{"to": []string{"@b"}, "type": "assignment", "title": "Haiku", "content": "About ravens", "idempotencyKey": "k"}))["id"]
+	if items := h.inbox(b); items[0]["assignmentId"] != id || items[0]["content"] != "About ravens" {
+		t.Fatal(items)
 	}
-	want := map[string]any{"id": task.ID, "title": "Write a haiku", "status": "completed", "result": "Black wings turn home"}
-	if !reflect.DeepEqual(answer["task"], want) {
-		t.Fatal(answer["task"])
+	h.tool(b, "assignment_update", map[string]any{"assignmentId": id, "status": "running"})
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
 	}
-	if got := structured(h.tool(token, "task_get", map[string]any{"taskId": task.ID})); got["result"] != "Black wings turn home" {
+
+	h = start(t, same)
+	who := structured(h.tool(b, "whoami", map[string]any{}))
+	if open := who["assignments"].([]any); len(open) != 1 || open[0].(map[string]any)["status"] != "running" {
+		t.Fatal("a fresh session cannot see its work", who)
+	}
+	h.tool(b, "assignment_update", map[string]any{"assignmentId": id, "status": "completed", "result": "Black wings turn home"})
+	if ref := h.inbox(a)[0]["assignment"].(map[string]any); ref["status"] != "completed" || ref["result"] != "Black wings turn home" {
+		t.Fatal(ref)
+	}
+	if got := structured(h.tool(a, "assignment_get", map[string]any{"assignmentId": id})); got["result"] != "Black wings turn home" {
 		t.Fatal(got)
 	}
-	if h.tool(token, "task_get", map[string]any{"taskId": "T-99"})["isError"] != true {
-		t.Fatal("missing task must be an error")
+	late := h.tool(b, "assignment_update", map[string]any{"assignmentId": id, "status": "running"})
+	if late["isError"] != true || !strings.Contains(late["content"].([]any)[0].(map[string]any)["text"].(string), "conflict") {
+		t.Fatal(late)
 	}
-	other := addResident(t, h, "other", nil)
-	if h.tool(other, "task_get", map[string]any{"taskId": task.ID})["isError"] != true {
-		t.Fatal("only your own tasks")
-	}
-}
-
-func TestIdempotentToolRetry(t *testing.T) {
-	h := start(t)
-	token := addResident(t, h, "grok", nil)
-	a := structured(h.tool(token, "post_notice", map[string]any{"title": "x", "idempotencyKey": "k1"}))
-	b := structured(h.tool(token, "post_notice", map[string]any{"title": "x", "idempotencyKey": "k1"}))
-	if a["id"] != b["id"] || a["replayed"] != false || b["replayed"] != true {
-		t.Fatal(a, b)
+	if h.tool(c, "assignment_get", map[string]any{"assignmentId": id})["isError"] != true {
+		t.Fatal("an ID alone opened the assignment")
 	}
 }
 
 func TestBodyLimit(t *testing.T) {
 	h := start(t)
-	token := addResident(t, h, "grok", nil)
+	token := addAgent(t, h, "grok", nil)
 	req, _ := http.NewRequest("POST", h.mcpURL(), bytes.NewReader(bytes.Repeat([]byte("a"), 2<<20)))
 	req.Header.Set("Authorization", "Bearer "+token)
 	res, err := http.DefaultClient.Do(req)

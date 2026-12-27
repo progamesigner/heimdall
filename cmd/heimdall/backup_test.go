@@ -24,18 +24,18 @@ func TestBackupRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
-	resident, token, err := s.Hub.AddResident(hub.ResidentInput{Name: "a"})
+	agent, token, err := s.Hub.AddAgent(hub.AgentInput{Name: ptr("a")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Hub.Dispatch(hub.DispatchInput{To: resident.ID, Title: "saved"}); err != nil {
+	if _, err := s.Hub.Send(hub.Owner, hub.SendInput{To: []string{agent.ID}, Type: "assignment", Title: "saved"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, stmt := range []string{
 		"INSERT INTO event_subs VALUES ('sub', 'a', 'inbox.message', 'https://example.com', 'secret', 1)",
 		"INSERT INTO verified_callbacks VALUES ('a', 'https://example.com', 1)",
 		"INSERT INTO oauth_clients VALUES ('client', 'hash', 'client', '[]', 1)",
-		`INSERT INTO oauth_grants (id,client_id,client_name,redirect_host,resident,resource,created_ms)
+		`INSERT INTO oauth_grants (id,client_id,client_name,redirect_host,agent,resource,created_ms)
  VALUES ('grant', 'client', 'client', 'example.com', 'a', 'resource', 1)`,
 		"INSERT INTO oauth_tokens VALUES ('hash', 'grant', 'refresh', 1, NULL)",
 	} {
@@ -67,7 +67,7 @@ func TestBackupRestore(t *testing.T) {
 	if err := run([]string{"restore", backup}); err == nil || !strings.Contains(err.Error(), "running") {
 		t.Fatalf("restore while running: %v", err)
 	}
-	if _, err := s.Hub.Dispatch(hub.DispatchInput{To: resident.ID, Title: "after snapshot"}); err != nil {
+	if _, err := s.Hub.Send(hub.Owner, hub.SendInput{To: []string{agent.ID}, Type: "assignment", Title: "after snapshot"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
@@ -89,7 +89,7 @@ func TestBackupRestore(t *testing.T) {
 		t.Fatal("restored state differs")
 	}
 	if _, ok := h.Authenticate(token); !ok {
-		t.Fatal("resident token lost")
+		t.Fatal("agent token lost")
 	}
 	for table, check := range map[string]struct{ column, want string }{
 		"event_subs": {"secret", "secret"}, "verified_callbacks": {"url", "https://example.com"},
@@ -152,7 +152,7 @@ func TestRestoreIntoFreshOrDamagedDataDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.Append(ctx, "notice.posted", "a", hub.Data{ID: "N-1", Title: "saved"}); err != nil {
+	if _, err := st.Append(ctx, "message.sent", "a", hub.Data{ID: "N-1", Title: "saved"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {
@@ -175,7 +175,7 @@ func TestRestoreIntoFreshOrDamagedDataDir(t *testing.T) {
 		}
 		events, err := restored.Since(ctx, 0)
 		_ = restored.Close()
-		if err != nil || len(events) != 1 || events[0].Type != "notice.posted" {
+		if err != nil || len(events) != 1 || events[0].Type != "message.sent" {
 			t.Fatalf("restored events: %+v, %v", events, err)
 		}
 	}
@@ -188,7 +188,7 @@ func TestRestoreCheckpointsCrashWAL(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.Append(ctx, "notice.posted", "a", hub.Data{ID: "N-9", Title: "stale"}); err != nil {
+		if _, err := st.Append(ctx, "message.sent", "a", hub.Data{ID: "N-9", Title: "stale"}, nil); err != nil {
 			t.Fatal(err)
 		}
 		os.Exit(0)
@@ -209,7 +209,7 @@ func TestRestoreCheckpointsCrashWAL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.Append(ctx, "notice.posted", "a", hub.Data{ID: "N-1", Title: "saved"}); err != nil {
+	if _, err := st.Append(ctx, "message.sent", "a", hub.Data{ID: "N-1", Title: "saved"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {
@@ -228,3 +228,5 @@ func TestRestoreCheckpointsCrashWAL(t *testing.T) {
 		t.Fatalf("stale WAL replayed after restore: %+v, %v", events, err)
 	}
 }
+
+func ptr(s string) *string { return &s }

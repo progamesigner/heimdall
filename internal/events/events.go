@@ -1,5 +1,5 @@
 // Package events implements the MCP Events extension (io.modelcontextprotocol/events):
-// a resident's inbox delivered as signed webhooks, or read by polling.
+// an agent's inbox delivered as signed webhooks, or read by polling.
 package events
 
 import (
@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,14 +41,14 @@ const (
 
 var eventTypes = []map[string]any{{
 	"name":        EventName,
-	"description": "A new item in your Heimdall inbox: a task, a message, an answer to your question, or an approval decision. Call the inbox tool to read and ack it.",
+	"description": "A new item in your Heimdall inbox: a message, question, notice, reply, assignment or change to one, or an approval decision. Call the inbox tool to read and ack it.",
 	"delivery":    []string{"webhook", "poll"},
 	"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
 	"payloadSchema": map[string]any{
 		"type": "object",
 		"properties": map[string]any{
 			"seq": map[string]any{"type": "integer"}, "kind": map[string]any{"type": "string"}, "from": map[string]any{"type": "string"},
-			"taskId": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}, "text": map[string]any{"type": "string"},
+			"assignmentId": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}, "content": map[string]any{"type": "string"},
 		},
 		"required": []string{"seq", "kind"},
 	},
@@ -62,7 +63,7 @@ type Delivery struct {
 }
 
 type sub struct {
-	id, resident, name, url, secret string
+	id, agent, name, url, secret string
 }
 
 type Options struct {
@@ -128,26 +129,24 @@ func checkName(name string) error {
 
 // Occurrence is one event as MCP Events delivers it.
 func Occurrence(it hub.Item) map[string]any {
-	text := it.Text
+	text := it.Content
 	if len(text) > 8000 {
-		text = text[:8000]
+		text = strings.ToValidUTF8(text[:8000], "")
 	}
 	return map[string]any{
 		"eventId":   "evt_" + strconv.FormatInt(it.Seq, 10),
 		"name":      EventName,
 		"timestamp": it.At,
-		"data":      map[string]any{"seq": it.Seq, "kind": it.Kind, "from": it.From, "taskId": it.TaskID, "title": it.Title, "text": text},
+		"data":      map[string]any{"seq": it.Seq, "kind": it.Kind, "from": it.From, "assignmentId": it.AssignmentID, "title": it.Title, "content": text},
 		"cursor":    strconv.FormatInt(it.Seq, 10),
 	}
 }
 
-func (ev *Events) Poll(resident string, p Params, authenticated ...hub.Resident) (map[string]any, error) {
+func (ev *Events) Poll(agent string, p Params) (map[string]any, error) {
 	if err := checkName(p.Name); err != nil {
 		return nil, err
 	}
-	// Read the watermark first so an empty page cannot skip a concurrent arrival.
-	watermark := ev.hub.Seq()
-	after := watermark
+	after := ev.hub.Seq()
 	if p.Cursor != nil {
 		n, err := strconv.ParseInt(*p.Cursor, 10, 64)
 		if err != nil || n < 0 {
@@ -159,34 +158,22 @@ func (ev *Events) Poll(resident string, p Params, authenticated ...hub.Resident)
 	if limit <= 0 {
 		limit = 50
 	}
-	limit = min(limit, 200)
-	var items []hub.Item
-	if len(authenticated) > 0 {
-		var err error
-		items, _, err = ev.hub.InboxFor(authenticated[0], after, limit+1)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		items = ev.hub.Inbox(resident, after, limit+1)
+	page, err := ev.hub.Inbox(agent, &after, min(limit, 200))
+	if err != nil {
+		return nil, err
 	}
-	page := items[:min(limit, len(items))]
-	out := make([]map[string]any, 0, len(page))
-	cursor := max(after, watermark)
-	for _, it := range page {
+	out := make([]map[string]any, 0, len(page.Items))
+	for _, it := range page.Items {
 		out = append(out, Occurrence(it))
 	}
-	if len(page) > 0 {
-		cursor = page[len(page)-1].Seq
-	}
-	return map[string]any{"events": out, "cursor": strconv.FormatInt(cursor, 10), "truncated": false, "hasMore": len(items) > limit, "nextPollMs": 30000}, nil
+	return map[string]any{"events": out, "cursor": strconv.FormatInt(page.Cursor, 10), "truncated": false, "hasMore": page.HasMore, "nextPollMs": 30000}, nil
 }
 
-func subID(resident, url, name string, args json.RawMessage) string {
+func subID(agent, url, name string, args json.RawMessage) string {
 	if len(args) == 0 {
 		args = json.RawMessage("{}")
 	}
-	raw, _ := json.Marshal([]any{resident, url, name, args})
+	raw, _ := json.Marshal([]any{agent, url, name, args})
 	sum := sha256.Sum256(raw)
 	return "sub_" + hex.EncodeToString(sum[:])[:24]
 }
@@ -205,18 +192,11 @@ func (ev *Events) checkURL(ctx context.Context, raw string) error {
 }
 
 // Subscribe upserts a webhook subscription. A new callback URL must echo a challenge first.
-func (ev *Events) Subscribe(ctx context.Context, resident string, p Params, authenticated ...hub.Resident) (map[string]any, error) {
+func (ev *Events) Subscribe(ctx context.Context, agent string, p Params) (map[string]any, error) {
 	if err := checkName(p.Name); err != nil {
 		return nil, err
 	}
-	live, err := ev.hub.Resident(resident)
-	if err != nil {
-		return nil, err
-	}
-	if len(authenticated) > 0 {
-		live = authenticated[0]
-	}
-	if err := ev.hub.WithLiveResident(live, func() error { return nil }); err != nil {
+	if _, err := ev.hub.Agent(agent); err != nil {
 		return nil, err
 	}
 	d := p.Delivery
@@ -229,9 +209,9 @@ func (ev *Events) Subscribe(ctx context.Context, resident string, p Params, auth
 	if err := ev.checkURL(ctx, d.URL); err != nil {
 		return nil, err
 	}
-	s := sub{id: subID(resident, d.URL, p.Name, p.Arguments), resident: resident, name: p.Name, url: d.URL, secret: d.Secret}
+	s := sub{id: subID(agent, d.URL, p.Name, p.Arguments), agent: agent, name: p.Name, url: d.URL, secret: d.Secret}
 	var one int
-	err = ev.db.QueryRowContext(ctx, `SELECT 1 FROM verified_callbacks WHERE resident = ? AND url = ?`, resident, d.URL).Scan(&one)
+	err := ev.db.QueryRowContext(ctx, `SELECT 1 FROM verified_callbacks WHERE agent = ? AND url = ?`, agent, d.URL).Scan(&one)
 	needsVerification := errors.Is(err, sql.ErrNoRows)
 	if needsVerification {
 		if err := ev.verify(ctx, s); err != nil {
@@ -245,14 +225,14 @@ func (ev *Events) Subscribe(ctx context.Context, resident string, p Params, auth
 		ttl = min(max(time.Duration(*p.TTLMs)*time.Millisecond, minTTL), maxTTL)
 	}
 	expires := time.Now().Add(ttl).UTC().Truncate(time.Millisecond)
-	if err := ev.hub.WithLiveResident(live, func() error {
+	if err := ev.hub.WhileLive(agent, func() error {
 		if needsVerification {
-			if _, err := ev.db.ExecContext(ctx, `INSERT OR REPLACE INTO verified_callbacks (resident, url, at_ms) VALUES (?, ?, ?)`, resident, d.URL, time.Now().UnixMilli()); err != nil {
+			if _, err := ev.db.ExecContext(ctx, `INSERT OR REPLACE INTO verified_callbacks (agent, url, at_ms) VALUES (?, ?, ?)`, agent, d.URL, time.Now().UnixMilli()); err != nil {
 				return err
 			}
 		}
-		_, err := ev.db.ExecContext(ctx, `INSERT OR REPLACE INTO event_subs (id, resident, name, url, secret, expires_ms) VALUES (?, ?, ?, ?, ?, ?)`,
-			s.id, resident, s.name, s.url, s.secret, expires.UnixMilli())
+		_, err := ev.db.ExecContext(ctx, `INSERT OR REPLACE INTO event_subs (id, agent, name, url, secret, expires_ms) VALUES (?, ?, ?, ?, ?, ?)`,
+			s.id, agent, s.name, s.url, s.secret, expires.UnixMilli())
 		return err
 	}); err != nil {
 		return nil, err
@@ -281,26 +261,17 @@ func (ev *Events) verify(ctx context.Context, s sub) error {
 	return jsonrpc.Errorf(jsonrpc.CallbackEndpoint, "callback verification failed", map[string]string{"reason": reason})
 }
 
-func (ev *Events) Unsubscribe(ctx context.Context, resident string, p Params, authenticated ...hub.Resident) (map[string]any, error) {
+func (ev *Events) Unsubscribe(ctx context.Context, agent string, p Params) (map[string]any, error) {
 	if err := checkName(p.Name); err != nil {
 		return nil, err
 	}
-	remove := func() error {
-		_, err := ev.db.ExecContext(ctx, `DELETE FROM event_subs WHERE resident = ? AND name = ? AND url = ?`, resident, p.Name, p.Delivery.URL)
-		return err
-	}
-	var err error
-	if len(authenticated) > 0 {
-		err = ev.hub.WithLiveResident(authenticated[0], remove)
-	} else {
-		err = remove()
-	}
+	_, err := ev.db.ExecContext(ctx, `DELETE FROM event_subs WHERE agent = ? AND name = ? AND url = ?`, agent, p.Name, p.Delivery.URL)
 	return map[string]any{}, err
 }
 
 // Subscribers reads all active subscriptions at the same instant for the owner view.
 func (ev *Events) Subscribers(now time.Time) map[string]bool {
-	rows, err := ev.db.Query("SELECT DISTINCT resident FROM event_subs WHERE expires_ms > ?", now.UnixMilli())
+	rows, err := ev.db.Query("SELECT DISTINCT agent FROM event_subs WHERE expires_ms > ?", now.UnixMilli())
 	if err != nil {
 		return nil
 	}
@@ -315,37 +286,34 @@ func (ev *Events) Subscribers(now time.Time) map[string]bool {
 	return active
 }
 
-// Subscribed reports whether the resident has a live subscription.
-func (ev *Events) Subscribed(resident string) bool {
+// Subscribed reports whether the agent has a live subscription.
+func (ev *Events) Subscribed(agent string) bool {
 	var n int
-	_ = ev.db.QueryRow(`SELECT COUNT(*) FROM event_subs WHERE resident = ? AND expires_ms > ?`, resident, time.Now().UnixMilli()).Scan(&n)
+	_ = ev.db.QueryRow(`SELECT COUNT(*) FROM event_subs WHERE agent = ? AND expires_ms > ?`, agent, time.Now().UnixMilli()).Scan(&n)
 	return n > 0
 }
 
 func (ev *Events) onNote(n hub.Note) {
-	if n.Recipient == "" {
-		return
-	}
-	rows, err := ev.db.Query(`SELECT id, name, url, secret FROM event_subs WHERE resident = ? AND name = ? AND expires_ms > ?`, n.Recipient, EventName, time.Now().UnixMilli())
+	rows, err := ev.db.Query(`SELECT id, name, url, secret FROM event_subs WHERE agent = ? AND name = ? AND expires_ms > ?`, n.Recipient, EventName, time.Now().UnixMilli())
 	if err != nil {
 		ev.log.Error("load subscriptions", "err", err)
 		return
 	}
 	var subs []sub
 	for rows.Next() {
-		s := sub{resident: n.Recipient}
+		s := sub{agent: n.Recipient}
 		if err := rows.Scan(&s.id, &s.name, &s.url, &s.secret); err == nil {
 			subs = append(subs, s)
 		}
 	}
 	_ = rows.Close()
-	occ := Occurrence(*n.Item)
+	occ := Occurrence(n.Item)
 	for _, s := range subs {
 		ev.wg.Add()
 		go func() {
 			defer ev.wg.Done()
 			status, _ := ev.post(context.Background(), s, occ["eventId"].(string), occ, 4)
-			ev.hub.RecordWake(s.resident, "mcp_events", status >= 200 && status < 300, "HTTP "+strconv.Itoa(status))
+			ev.hub.RecordWake(s.agent, "mcp_events", status >= 200 && status < 300, "HTTP "+strconv.Itoa(status))
 			if status == http.StatusGone {
 				_, _ = ev.db.Exec(`DELETE FROM event_subs WHERE id = ?`, s.id)
 			}

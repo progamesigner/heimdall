@@ -1,5 +1,5 @@
-// Package wake nudges residents that cannot listen on their own: it batches news per
-// resident and keeps each provider under its documented rate limit.
+// Package wake nudges agents that cannot listen on their own: it batches news per
+// agent and keeps each provider under its documented rate limit.
 package wake
 
 import (
@@ -95,23 +95,19 @@ func New(h *hub.Hub, log *slog.Logger, opts Options) *Waker {
 	if opts.AllowInsecure {
 		w.webhook = opts.HTTP
 	}
-	h.On(func(n hub.Note) {
-		if n.Recipient != "" {
-			w.Schedule(n.Recipient)
-		}
-	})
-	for _, r := range h.Residents() {
-		if h.Unacked(r.ID) > 0 {
-			w.Schedule(r.ID)
+	h.On(func(n hub.Note) { w.Schedule(n.Recipient) })
+	for _, a := range h.Agents() {
+		if _, unacked, err := h.Newest(a.ID); err == nil && unacked > 0 {
+			w.Schedule(a.ID)
 		}
 	}
 	return w
 }
 
-// Schedule wakes the resident after the debounce, or later if the provider's interval is not up.
+// Schedule wakes the agent after the debounce, or later if the provider's interval is not up.
 func (w *Waker) Schedule(id string) {
-	r, err := w.hub.Resident(id)
-	if err != nil || r.Wake.Type == "none" || r.Wake.Type == "mcp_events" {
+	a, err := w.hub.Agent(id)
+	if err != nil || a.Wake.Type == "none" || a.Wake.Type == "mcp_events" {
 		return
 	}
 	w.mu.Lock()
@@ -120,10 +116,10 @@ func (w *Waker) Schedule(id string) {
 		return
 	}
 	last := w.last[id]
-	if r.LastWake != nil && r.LastWake.At.After(last) {
-		last = r.LastWake.At
+	if a.LastWake != nil && a.LastWake.At.After(last) {
+		last = a.LastWake.At
 	}
-	delay := max(w.opts.Debounce, time.Until(last.Add(w.gaps[r.Wake.Type])))
+	delay := max(w.opts.Debounce, time.Until(last.Add(w.gaps[a.Wake.Type])))
 	w.wg.Add()
 	w.timers[id] = time.AfterFunc(delay, func() {
 		defer w.wg.Done()
@@ -138,20 +134,20 @@ func (w *Waker) Schedule(id string) {
 }
 
 func (w *Waker) fire(id string) {
-	r, err := w.hub.Resident(id)
+	a, err := w.hub.Agent(id)
 	if err != nil {
 		return
 	}
 	for attempt := 0; attempt <= w.opts.Retries; attempt++ {
-		text, unacked, err := Text(w.hub, r)
+		text, unacked, err := Text(w.hub, a)
 		if err != nil || unacked == 0 {
 			return
 		}
 		w.mu.Lock()
 		w.last[id] = time.Now()
 		w.mu.Unlock()
-		ok, detail, retry := w.deliver(r, text, unacked)
-		w.hub.RecordWake(id, r.Wake.Type, ok, detail, r)
+		ok, detail, retry := w.deliver(a, text, unacked)
+		w.hub.RecordWake(id, a.Wake.Type, ok, detail)
 		w.mu.Lock()
 		stopped := w.stopped
 		w.mu.Unlock()
@@ -162,20 +158,20 @@ func (w *Waker) fire(id string) {
 	}
 }
 
-func (w *Waker) deliver(r hub.Resident, text string, unacked int) (ok bool, detail string, retry bool) {
+func (w *Waker) deliver(a hub.Agent, text string, unacked int) (ok bool, detail string, retry bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	wk := r.Wake
+	wk := a.Wake
 	switch wk.Type {
 	case "webhook":
 		// Grok Bot routines take a bearer key; Standard Webhooks signing is added when a whsec_ secret is set.
-		body, _ := json.Marshal(map[string]any{"text": text, "resident": r.ID, "unacked": unacked})
+		body, _ := json.Marshal(map[string]any{"text": text, "agent": a.ID, "unacked": unacked})
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, wk.URL, bytes.NewReader(body))
 		if err != nil {
 			return false, "config error: invalid webhook URL", false
 		}
 		if wk.Secret != "" {
-			h, err := webhooks.Sign(wk.Secret, "wake_"+r.ID+"_"+strconv.FormatInt(w.hub.Seq(), 10), body, time.Now())
+			h, err := webhooks.Sign(wk.Secret, "wake_"+a.ID+"_"+strconv.FormatInt(w.hub.Seq(), 10), body, time.Now())
 			if err != nil {
 				return false, "config error: " + err.Error(), false
 			}
@@ -237,7 +233,7 @@ func (w *Waker) deliver(r hub.Resident, text string, unacked int) (ok bool, deta
 
 func clip(s string, n int) string {
 	if len(s) > n {
-		return s[:n]
+		return strings.ToValidUTF8(s[:n], "")
 	}
 	return s
 }
@@ -259,30 +255,19 @@ func (w *Waker) Stop() {
 // Idle waits until nothing is scheduled or running (tests).
 func (w *Waker) Idle() { w.wg.Wait() }
 
-// Text is what a woken resident reads: how much is new, the newest item, and what to do.
-func Text(h *hub.Hub, r hub.Resident) (string, int, error) {
-	items, count, err := h.InboxFor(r, 0, 1<<30)
-	if err != nil {
+// Text is what a woken agent reads: how much is new, the newest item, and what to do.
+func Text(h *hub.Hub, a hub.Agent) (string, int, error) {
+	n, unacked, err := h.Newest(a.ID)
+	if err != nil || unacked == 0 {
 		return "", 0, err
 	}
-	var unacked []hub.Item
-	for _, it := range items {
-		if !it.Acked {
-			unacked = append(unacked, it)
-		}
+	about := n.Kind + " from " + n.FromHandle
+	if n.AssignmentID != "" {
+		about += " " + n.AssignmentID
 	}
-	lines := []string{fmt.Sprintf("Heimdall: %d new item(s) for %s.", len(unacked), r.Name)}
-	if len(unacked) > 0 {
-		n := unacked[len(unacked)-1]
-		s := n.Kind
-		if n.TaskID != "" {
-			s += " " + n.TaskID
-		}
-		if n.Title != "" {
-			s += ` "` + n.Title + `"`
-		}
-		lines = append(lines, "Newest: "+s+": "+clip(n.Text, 1500))
+	if n.Title != "" {
+		about += ` "` + n.Title + `"`
 	}
-	lines = append(lines, "Use the heimdall MCP tools: call inbox to read everything, ack what you have read, then report with task_update, ask_owner or request_approval.")
-	return strings.Join(lines, "\n"), count, nil
+	return fmt.Sprintf("Heimdall: %d new item(s) for %s.\nNewest: %s: %s\nUse the heimdall MCP tools: call inbox to read everything, ack what you have read, then respond with reply, assignment_update or request_approval.",
+		unacked, a.Name, about, clip(n.Content, 1500)), unacked, nil
 }

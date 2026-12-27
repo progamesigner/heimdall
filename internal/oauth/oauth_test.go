@@ -87,16 +87,16 @@ func tokenRequest(s *Server, f url.Values) *httptest.ResponseRecorder {
 	return w
 }
 
-func TestRemovedResidentDoesNotRecoverConnections(t *testing.T) {
+func TestRemovedAgentDoesNotRecoverConnections(t *testing.T) {
 	s, _ := testServer(t)
 	f, tokens := issueTokens(t, s)
-	original := s.hub.Residents()[0].ID
+	original := s.hub.Agents()[0].ID
 	mustExec(t, s, `INSERT INTO event_subs VALUES ('sub', ?, 'app', 'https://app.example/events', 'secret', ?)`, original, s.now().Add(time.Hour).UnixMilli())
 	mustExec(t, s, `INSERT INTO verified_callbacks VALUES (?, 'https://app.example/events', ?)`, original, s.now().UnixMilli())
-	if err := s.hub.RemoveResident(original); err != nil {
+	if err := s.hub.RemoveAgent(original); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.hub.AddResident(hub.ResidentInput{Name: "app"}); err != nil {
+	if _, _, err := s.hub.AddAgent(hub.AgentInput{Name: ptr("app")}); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := s.Authenticate(httptest.NewRequest("GET", "https://hub.example/mcp", nil), tokens["access_token"]); ok {
@@ -107,11 +107,11 @@ func TestRemovedResidentDoesNotRecoverConnections(t *testing.T) {
 	}
 	for _, table := range []string{"event_subs", "verified_callbacks"} {
 		var n int
-		if err := s.db.QueryRow(`SELECT COUNT(*) FROM `+table+` WHERE resident = ?`, original).Scan(&n); err != nil {
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM `+table+` WHERE agent = ?`, original).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		if n != 0 {
-			t.Error(table, "retained removed resident's subscriptions")
+			t.Error(table, "retained removed agent's subscriptions")
 		}
 	}
 }
@@ -252,7 +252,7 @@ func TestSpentCodeRetentionExpires(t *testing.T) {
 	}
 }
 
-func TestApproveRejectsClosedRequestsWithoutCreatingResidents(t *testing.T) {
+func TestApproveRejectsClosedRequestsWithoutCreatingAgents(t *testing.T) {
 	for _, status := range []string{"denied", "approved", "expired"} {
 		t.Run(status, func(t *testing.T) {
 			s, _ := testServer(t)
@@ -271,8 +271,8 @@ func TestApproveRejectsClosedRequestsWithoutCreatingResidents(t *testing.T) {
 			if err := s.Approve("request", "", ""); !hub.IsCode(err, "not_found") {
 				t.Fatalf("approve: %v", err)
 			}
-			if residents := s.hub.Residents(); len(residents) != 0 {
-				t.Fatalf("rejected approval created %d residents", len(residents))
+			if agents := s.hub.Agents(); len(agents) != 0 {
+				t.Fatalf("rejected approval created %d agents", len(agents))
 			}
 		})
 	}
@@ -297,18 +297,18 @@ func TestApproveAndDenyClaimTheSameRequest(t *testing.T) {
 		go func() { <-start; denied <- s.Deny(name) }()
 		close(start)
 		approveErr, denyErr := <-approved, <-denied
-		var residentErr error = &hub.Error{Code: "not_found"}
-		for _, r := range s.hub.Residents() {
+		var agentErr error = &hub.Error{Code: "not_found"}
+		for _, r := range s.hub.Agents() {
 			if r.Name == name {
-				residentErr = nil
+				agentErr = nil
 			}
 		}
 		if approveErr == nil {
-			if !hub.IsCode(denyErr, "not_found") || residentErr != nil {
-				t.Fatalf("approved: deny=%v resident=%v", denyErr, residentErr)
+			if !hub.IsCode(denyErr, "not_found") || agentErr != nil {
+				t.Fatalf("approved: deny=%v agent=%v", denyErr, agentErr)
 			}
-		} else if !hub.IsCode(approveErr, "not_found") || denyErr != nil || !hub.IsCode(residentErr, "not_found") {
-			t.Fatalf("denied: approve=%v deny=%v resident=%v", approveErr, denyErr, residentErr)
+		} else if !hub.IsCode(approveErr, "not_found") || denyErr != nil || !hub.IsCode(agentErr, "not_found") {
+			t.Fatalf("denied: approve=%v deny=%v agent=%v", approveErr, denyErr, agentErr)
 		}
 	}
 }
@@ -332,10 +332,10 @@ func gateClock(t *testing.T, s *Server, call int) (<-chan struct{}, func()) {
 	return entered, release
 }
 
-func TestAuthenticateDoesNotRebindRemovedResident(t *testing.T) {
+func TestAuthenticateDoesNotRebindRemovedAgent(t *testing.T) {
 	s, _ := testServer(t)
 	_, tokens := issueTokens(t, s)
-	original := s.hub.Residents()[0].ID
+	original := s.hub.Agents()[0].ID
 	entered, release := gateClock(t, s, 1)
 	done := make(chan bool, 1)
 	go func() {
@@ -343,19 +343,19 @@ func TestAuthenticateDoesNotRebindRemovedResident(t *testing.T) {
 		done <- ok
 	}()
 	<-entered
-	if err := s.hub.RemoveResident(original); err != nil {
+	if err := s.hub.RemoveAgent(original); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.hub.AddResident(hub.ResidentInput{Name: "app"}); err != nil {
+	if _, _, err := s.hub.AddAgent(hub.AgentInput{Name: ptr("app")}); err != nil {
 		t.Fatal(err)
 	}
 	release()
 	if <-done {
-		t.Fatal("old access token authenticated as the replacement resident")
+		t.Fatal("old access token authenticated as the replacement agent")
 	}
 }
 
-func TestApproveDoesNotGrantReplacementResident(t *testing.T) {
+func TestApproveDoesNotGrantReplacementAgent(t *testing.T) {
 	for _, existing := range []bool{true, false} {
 		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
 			s, _ := testServer(t)
@@ -363,36 +363,36 @@ func TestApproveDoesNotGrantReplacementResident(t *testing.T) {
 			req := *s.reqs["request"]
 			req.Status, req.redirect = "pending", ""
 			s.reqs["second"] = &req
-			resident, name := s.hub.Residents()[0].ID, ""
+			agent, name := s.hub.Agents()[0].ID, ""
 			if !existing {
-				resident, name = "", "new-app"
+				agent, name = "", "new-app"
 			}
 			entered, release := gateClock(t, s, 2)
 			done := make(chan error, 1)
-			go func() { done <- s.Approve("second", resident, name) }()
+			go func() { done <- s.Approve("second", agent, name) }()
 			<-entered
 			if !existing {
-				for _, r := range s.hub.Residents() {
+				for _, r := range s.hub.Agents() {
 					if r.Name == "new-app" {
-						resident = r.ID
+						agent = r.ID
 					}
 				}
 			}
-			old, _ := s.hub.Resident(resident)
-			nameOfResident := old.Name
-			if err := s.hub.RemoveResident(resident); err != nil {
+			old, _ := s.hub.Agent(agent)
+			nameOfAgent := old.Name
+			if err := s.hub.RemoveAgent(agent); err != nil {
 				t.Fatal(err)
 			}
-			replacement, _, err := s.hub.AddResident(hub.ResidentInput{Name: nameOfResident})
+			replacement, _, err := s.hub.AddAgent(hub.AgentInput{Name: ptr(nameOfAgent)})
 			if err != nil {
 				t.Fatal(err)
 			}
 			release()
 			if err := <-done; !hub.IsCode(err, "not_found") {
-				t.Errorf("approve removed resident: %v", err)
+				t.Errorf("approve removed agent: %v", err)
 			}
-			if replacement, err := s.hub.Resident(replacement.ID); err != nil || replacement.Name != nameOfResident {
-				t.Fatalf("replacement resident lost: %+v, %v", replacement, err)
+			if replacement, err := s.hub.Agent(replacement.ID); err != nil || replacement.Name != nameOfAgent {
+				t.Fatalf("replacement agent lost: %+v, %v", replacement, err)
 			}
 			if req.Status != "pending" || req.redirect != "" {
 				t.Error("rejected approval issued a redirect")
@@ -408,7 +408,7 @@ func TestApproveDoesNotGrantReplacementResident(t *testing.T) {
 	}
 }
 
-func TestApproveGrantFailureCleansUpOnlyNewResident(t *testing.T) {
+func TestApproveGrantFailureCleansUpOnlyNewAgent(t *testing.T) {
 	for _, existing := range []bool{false, true} {
 		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
 			s, _ := testServer(t)
@@ -416,19 +416,19 @@ func TestApproveGrantFailureCleansUpOnlyNewResident(t *testing.T) {
 			req := *s.reqs["request"]
 			req.Status, req.redirect = "pending", ""
 			s.reqs["second"] = &req
-			resident, name := "", "new-app"
+			agent, name := "", "new-app"
 			if existing {
-				resident, name = s.hub.Residents()[0].ID, ""
+				agent, name = s.hub.Agents()[0].ID, ""
 			}
 			mustExec(t, s, `CREATE TRIGGER fail_grant BEFORE INSERT ON oauth_grants BEGIN SELECT RAISE(FAIL, 'simulated grant write failure'); END`)
-			if err := s.Approve("second", resident, name); err == nil || !strings.Contains(err.Error(), "simulated grant write failure") {
+			if err := s.Approve("second", agent, name); err == nil || !strings.Contains(err.Error(), "simulated grant write failure") {
 				t.Fatalf("approve grant failure: %v", err)
 			}
-			if len(s.hub.Residents()) != 1 {
-				t.Fatal("failed approval left a new resident")
+			if len(s.hub.Agents()) != 1 {
+				t.Fatal("failed approval left a new agent")
 			}
-			if _, err := s.hub.Resident(s.hub.Residents()[0].ID); err != nil {
-				t.Fatalf("failed approval removed existing resident: %v", err)
+			if _, err := s.hub.Agent(s.hub.Agents()[0].ID); err != nil {
+				t.Fatalf("failed approval removed existing agent: %v", err)
 			}
 			grants, err := s.Grants()
 			if err != nil {
@@ -438,7 +438,7 @@ func TestApproveGrantFailureCleansUpOnlyNewResident(t *testing.T) {
 				t.Fatalf("failed approval: request=%+v grants=%d codes=%d", req, len(grants), len(s.codes))
 			}
 			mustExec(t, s, `DROP TRIGGER fail_grant`)
-			if err := s.Approve("second", resident, name); err != nil {
+			if err := s.Approve("second", agent, name); err != nil {
 				t.Fatalf("retry approval: %v", err)
 			}
 			if req.Status != "approved" {
@@ -451,8 +451,8 @@ func TestApproveGrantFailureCleansUpOnlyNewResident(t *testing.T) {
 func TestApproveGeneratesNewIDForSameName(t *testing.T) {
 	s, _ := testServer(t)
 	_, _ = issueTokens(t, s)
-	old := s.hub.Residents()[0]
-	if err := s.hub.RemoveResident(old.ID); err != nil {
+	old := s.hub.Agents()[0]
+	if err := s.hub.RemoveAgent(old.ID); err != nil {
 		t.Fatal(err)
 	}
 	req := *s.reqs["request"]
@@ -461,8 +461,10 @@ func TestApproveGeneratesNewIDForSameName(t *testing.T) {
 	if err := s.Approve("second", "", old.Name); err != nil {
 		t.Fatal(err)
 	}
-	residents := s.hub.Residents()
-	if len(residents) != 1 || residents[0].ID == old.ID || residents[0].Name != old.Name {
-		t.Fatalf("OAuth replacement: %+v", residents)
+	agents := s.hub.Agents()
+	if len(agents) != 1 || agents[0].ID == old.ID || agents[0].Name != old.Name {
+		t.Fatalf("OAuth replacement: %+v", agents)
 	}
 }
+
+func ptr(s string) *string { return &s }

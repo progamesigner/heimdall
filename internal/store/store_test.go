@@ -81,7 +81,7 @@ func TestReplayStopsOnVisitorErrorAndReleasesConnection(t *testing.T) {
 	}
 	defer s.Close()
 	for i := range 3 {
-		if _, err := s.Append(ctx, "test", "owner", i); err != nil {
+		if _, err := s.Append(ctx, "test", "owner", i, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
