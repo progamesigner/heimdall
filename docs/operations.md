@@ -38,15 +38,13 @@ The CLI runs `VACUUM INTO` against `heimdall.db` directly. The snapshot includes
 
 Restoring a snapshot can roll back revocations. Review access and reconcile outstanding work before exposing a restored instance.
 
-When a new version changes the schema, it first saves a copy next to the database, named like `heimdall.db.v5-TIMESTAMP.bak`. To go back, [restore that copy with the old binary](upgrade.md#go-back).
-
 To recover, stop the daemon and every other writer, then back up the current database to a different path. **Restore replaces the live database.**
 
 ```sh
 ./heimdall restore /safe/path/heimdall.db
 ```
 
-Restore takes the same data directory lock as the daemon. It validates and migrates a temporary copy, replaces the database and clears stale WAL files. If the daemon or another restore holds the lock, the command stops. Restart Heimdall and check `./heimdall state`.
+Restore takes the same data directory lock as the daemon. It validates a temporary copy, replaces the database and clears stale WAL files. If the daemon or another restore holds the lock, the command stops. Restart Heimdall and check `./heimdall state`.
 
 ## Development
 
@@ -54,6 +52,4 @@ Restore takes the same data directory lock as the daemon. It validates and migra
 go test -race ./...
 ```
 
-Add the next numbered SQL file under [migrations](../internal/store/migrations/) and append its filename to `migrations` in [store.go](../internal/store/store.go). Leave applied migrations intact. Each migration and its version record share one transaction. Use simple semicolon-separated statements. Avoid transaction control, triggers and semicolons inside strings.
-
-Keep `0001_baseline.sql` as the compatibility fixture. `TestMigrationsPreserveBaselineState` builds the baseline with historical events, applies every migration and checks the inbox, open questions, authentication and ID counters. Add tests for each data transformation.
+The whole database schema is in [schema.sql](../internal/store/schema.sql). If you change it, raise `schemaVersion` in [store.go](../internal/store/store.go). There are no migrations. Heimdall refuses a database or backup with any other schema version and leaves the file unchanged, so start with a new data directory.

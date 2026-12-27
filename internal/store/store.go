@@ -5,7 +5,7 @@ package store
 import (
 	"context"
 	"database/sql"
-	"embed"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -14,11 +14,11 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-//go:embed migrations/*.sql
-var migrationFiles embed.FS
+//go:embed schema.sql
+var schema string
 
-// Migrations only go forward; to undo one, add another.
-var migrations = []string{"0001_baseline.sql", "0002_spent_codes.sql", "0003_wake_secrets.sql", "0004_interactions.sql", "0005_grant_tools.sql", "0006_remove_bridge.sql", "0007_agents.sql"}
+// schemaVersion marks files that schema.sql created; change both together.
+const schemaVersion = 1
 
 // Event is one row of the log.
 type Event struct {
@@ -33,7 +33,7 @@ type Store struct {
 	db *sql.DB
 }
 
-// Open opens the SQLite file at path and brings its schema up to date.
+// Open opens the SQLite file at path and creates its schema if it is new.
 func Open(ctx context.Context, path string) (*Store, error) {
 	q := url.Values{}
 	// busy_timeout first: switching to WAL needs a lock another process may hold.
@@ -48,7 +48,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	// One connection serializes writers, which SQLite needs anyway.
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db}
-	if err := s.migrate(ctx, path); err != nil {
+	if err := s.prepare(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -60,43 +60,35 @@ func (s *Store) Close() error { return s.db.Close() }
 // DB is for the side tables (subscriptions, OAuth); the event log goes through Append.
 func (s *Store) DB() *sql.DB { return s.db }
 
-func (s *Store) migrate(ctx context.Context, path string) error {
-	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL)`); err != nil {
+// prepare creates the schema in an empty file and refuses one that holds a different schema.
+func (s *Store) prepare(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	var current int
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&current); err != nil {
+	defer tx.Rollback()
+	var tables int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema`).Scan(&tables); err != nil {
 		return err
 	}
-	if current > len(migrations) {
-		return fmt.Errorf("database schema is version %d, newer than this heimdall knows (%d); upgrade heimdall", current, len(migrations))
+	if tables > 0 {
+		return checkSchema(ctx, tx)
 	}
-	if current > 0 && current < len(migrations) {
-		// Older builds cannot read a migrated file, so keep one they can restore.
-		if err := Backup(ctx, path, fmt.Sprintf("%s.v%d-%d.bak", path, current, time.Now().UnixMilli())); err != nil {
-			return fmt.Errorf("back up before migrating: %w", err)
-		}
+	if _, err := tx.ExecContext(ctx, schema+fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+		return err
 	}
-	for v := current + 1; v <= len(migrations); v++ {
-		raw, err := migrationFiles.ReadFile("migrations/" + migrations[v-1])
-		if err != nil {
-			return err
-		}
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, string(raw)); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("migration %d: %w", v, err)
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?, ?)`, v, time.Now().UnixMilli()); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
+	return tx.Commit()
+}
+
+func checkSchema(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) error {
+	var version int
+	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version != schemaVersion {
+		return fmt.Errorf("database schema is version %d, but this heimdall needs %d; use a new data directory", version, schemaVersion)
 	}
 	return nil
 }

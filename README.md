@@ -43,8 +43,7 @@ Once that works, [set up automatic delivery](docs/assistants.md) if your assista
 
 - [Choose an assistant](docs/assistants.md) covers Dots, Claude Duet, Muse, Gemini Agent, Grok Bot, Siri AI and Raycast AI.
 - [Manage agents and assignments](docs/access.md) explains contacts, assignments, approvals, tokens and wake settings.
-- [Upgrade](docs/upgrade.md) covers the move from residents and tasks, and how to go back.
-- [Run and maintain Heimdall](docs/operations.md) covers Docker, backups, recovery, testing and schema changes.
+- [Run and maintain Heimdall](docs/operations.md) covers Docker, backups, recovery, testing and the database schema.
 
 Heimdall started as the daemon in Raven's Rest. Raven's Rest now runs as a Herdr mod and uses the same private owner API as the CLI.
 

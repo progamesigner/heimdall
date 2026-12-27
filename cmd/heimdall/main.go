@@ -182,10 +182,6 @@ func serve(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	// Refuse rather than silently drop access that an older configuration still promises.
-	if os.Getenv("HEIMDALL_BRIDGE") != "" {
-		return errors.New("HEIMDALL_BRIDGE is no longer supported: connect agents to Huginn and Muninn directly, then unset it (see docs/upgrade.md)")
-	}
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(env("HEIMDALL_LOG_LEVEL", "info"))); err != nil {
 		return fmt.Errorf("HEIMDALL_LOG_LEVEL: %w", err)

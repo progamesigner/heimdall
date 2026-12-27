@@ -132,7 +132,7 @@ func TestCLIRequests(t *testing.T) {
 		}
 	}
 	got = ""
-	// A script that still calls a removed command must fail, not print help and succeed.
+	// A script that still calls an unknown command must fail, not print help and succeed.
 	for _, args := range []string{"dispatch|@muse|x", "resident|add|x", "agent|add|x|-wake|{", "agent|frob|x", "reply|M-1", "assign|@muse"} {
 		if err := run(strings.Split(args, "|")); err == nil || got != "" {
 			t.Errorf("%s: err %v, sent %q", args, err, got)
@@ -147,14 +147,5 @@ func TestCLIShowsNamesNextToIDs(t *testing.T) {
 	m := state["messages"].([]any)[0].(map[string]any)
 	if m["fromName"] != "Muse" || m["toName"] != "Duet, owner" || m["from"] != "id-a" {
 		t.Fatal(m)
-	}
-}
-
-// An upgrade must not start while a bridge file still grants access that no longer exists.
-func TestServeRefusesRemovedBridge(t *testing.T) {
-	t.Setenv("HEIMDALL_DATA", t.TempDir())
-	t.Setenv("HEIMDALL_BRIDGE", "bridge.json")
-	if err := run([]string{"serve", "-public", "127.0.0.1:0", "-owner", "127.0.0.1:0"}); err == nil || !strings.Contains(err.Error(), "docs/upgrade.md") {
-		t.Fatalf("started with a bridge configured: %v", err)
 	}
 }

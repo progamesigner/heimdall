@@ -26,7 +26,7 @@ func LockDataDir(dir string) (*os.File, error) {
 	return f, nil
 }
 
-// Backup snapshots all SQLite tables, including secrets, without migrating the source.
+// Backup snapshots all SQLite tables, including secrets.
 func Backup(ctx context.Context, source, destination string) (err error) {
 	source, err = filepath.Abs(source)
 	if err != nil {
@@ -40,12 +40,8 @@ func Backup(ctx context.Context, source, destination string) (err error) {
 		return err
 	}
 	defer db.Close()
-	var version int
-	if err := db.QueryRowContext(ctx, "SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil {
+	if err := checkSchema(ctx, db); err != nil {
 		return fmt.Errorf("read backup source: %w", err)
-	}
-	if version < 1 || version > len(migrations) {
-		return fmt.Errorf("unsupported backup schema version %d", version)
 	}
 	f, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {

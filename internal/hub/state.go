@@ -219,7 +219,7 @@ func (s *state) live(id string) bool {
 
 var notHandle = regexp.MustCompile(`[^a-z0-9]+`)
 
-// freeHandle derives an unused handle from a display name. Logs older than handles rely on it too.
+// freeHandle derives an unused handle from a display name.
 func (s *state) freeHandle(name string) string {
 	base := strings.Trim(notHandle.ReplaceAllString(strings.ToLower(name), "-"), "-")
 	base = strings.TrimRight(base[:min(len(base), 28)], "-")
@@ -268,12 +268,6 @@ func (s *state) apply(e Ev) []string {
 	}
 	switch e.Type {
 	case "agent.added":
-		if old := s.agents[d.ID]; old != nil {
-			s.release(old)
-		}
-		if d.Handle == "" {
-			d.Handle = s.freeHandle(d.Name)
-		}
 		s.agents[d.ID] = &Agent{ID: d.ID, Kind: d.Kind, Active: true, JoinedAt: e.At}
 		s.describe(s.agents[d.ID], d)
 	case "agent.updated":

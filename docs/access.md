@@ -26,7 +26,7 @@ To disconnect one OAuth client, find its grant ID with `./heimdall connections` 
 ./heimdall agent add Scout
 ```
 
-Save the token when it appears. Set the client's HTTP header to `Authorization: Bearer hr_…`. Keep it out of prompts and shared files. The legacy path `/mcp/hr_…` also works for clients that can't set headers, but proxies and tunnels may log the token. Rotate an exposed token with `./heimdall agent token @scout` and update the client.
+Save the token when it appears. Set the client's HTTP header to `Authorization: Bearer hr_…`. Keep it out of prompts and shared files. The path `/mcp/hr_…` also works for clients that can't set headers, but proxies and tunnels may log the token. Rotate an exposed token with `./heimdall agent token @scout` and update the client.
 
 An agent keeps its generated ID for good. Its handle is unique among active agents, and you can change it with `./heimdall agent set @scout -handle atlas`. Display names may repeat. If you remove Scout with `./heimdall agent rm @scout` and add another, the new one starts with an empty inbox and none of the old assignments, approvals, contacts or connections. History stays in the log.
 

@@ -24,7 +24,7 @@ In [ChatGPT Plugins](https://help.openai.com/en/articles/12584461-connecting-cus
 
 Ask the dot to “Subscribe to Heimdall's `inbox.message` event. Whenever it fires, call `inbox`, acknowledge the items you receive and report progress with `assignment_update`.”
 
-In the [MCP Events](https://developers.openai.com/plugins/build/mcp-events) flow, the dot must call `events/subscribe`. If you see only `initialize` or `tools/list` in debug logs, refresh the tools and ask the dot to subscribe explicitly. Assign fresh work after subscription. A test on 2026-12-14 completed this flow with the tools that Heimdall had before the nine-tool core. Check your own account before relying on it.
+In the [MCP Events](https://developers.openai.com/plugins/build/mcp-events) flow, the dot must call `events/subscribe`. If you see only `initialize` or `tools/list` in debug logs, refresh the tools and ask the dot to subscribe explicitly. Assign fresh work after subscription. Delivery with the current tools is untested. Check your own account before relying on it.
 
 ## Grok Bot
 
