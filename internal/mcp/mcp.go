@@ -15,7 +15,6 @@ import (
 
 	"github.com/progamesigner/heimdall/internal/events"
 	"github.com/progamesigner/heimdall/internal/hub"
-	"github.com/progamesigner/heimdall/internal/huginn"
 	"github.com/progamesigner/heimdall/internal/jsonrpc"
 	"github.com/progamesigner/heimdall/internal/oauth"
 )
@@ -28,7 +27,7 @@ The owner dispatches tasks to you here and you report back here.
 2. Replies carry a task summary; task_get reads a task in full. For each task: task_update status running when you start, completed with a result when done, failed with a note if you cannot.
 3. Need a decision? ask_owner. About to act outside (send, buy, delete, publish)? request_approval and wait for the decision in your inbox.
 4. Found something the owner should see? post_notice. Plain update? message_owner.
-For tools with an idempotencyKey, reuse it on retries. If approval is pending, wait for a decision, then repeat the same arguments with approvalId only after approval.`
+For tools with an idempotencyKey, reuse it on retries.`
 
 var routed = []string{"events/poll", "events/stream", "events/subscribe", "events/unsubscribe"}
 
@@ -54,7 +53,6 @@ var tools = json.RawMessage(`[
 ]`)
 
 type Handler struct {
-	Bridge *huginn.Bridge
 	Hub    *hub.Hub
 	Events *events.Events
 	OAuth  *oauth.Server
@@ -213,7 +211,7 @@ func (h *Handler) call(r *http.Request, me hub.Resident, req jsonrpc.Request) (a
 	case "ping":
 		return map[string]any{}, nil
 	case "tools/list":
-		return map[string]any{"tools": h.available(r, me.ID)}, nil
+		return map[string]any{"tools": tools}, nil
 	case "tools/call":
 		var p struct {
 			Name      string          `json:"name"`
@@ -225,7 +223,7 @@ func (h *Handler) call(r *http.Request, me hub.Resident, req jsonrpc.Request) (a
 		if len(p.Arguments) == 0 || string(p.Arguments) == "null" {
 			p.Arguments = json.RawMessage("{}")
 		}
-		out, err := h.tool(r, me, p.Name, p.Arguments)
+		out, err := h.tool(me, p.Name, p.Arguments)
 		if err != nil {
 			var he *hub.Error
 			if errors.As(err, &he) {
@@ -279,9 +277,7 @@ func decode[T any](args json.RawMessage) (T, error) {
 	return v, nil
 }
 
-func (h *Handler) tool(r *http.Request, me hub.Resident, name string, args json.RawMessage) (any, error) {
-	b := h.Bridge
-	ctx := r.Context()
+func (h *Handler) tool(me hub.Resident, name string, args json.RawMessage) (any, error) {
 	switch name {
 	case "inbox":
 		a, err := decode[struct {
@@ -327,9 +323,6 @@ func (h *Handler) tool(r *http.Request, me hub.Resident, name string, args json.
 			return nil, err
 		}
 		q, replayed, err := h.Hub.AskOwner(me.ID, a, me)
-		if err == nil && b.Enabled(me.ID) && q.Answer == nil {
-			err = b.Ask(ctx, q.ID, me.ID, q.Text, q.Options, 0)
-		}
 		return struct {
 			hub.Question
 			Replayed bool `json:"replayed"`
@@ -340,9 +333,6 @@ func (h *Handler) tool(r *http.Request, me hub.Resident, name string, args json.
 			return nil, err
 		}
 		ap, replayed, err := h.Hub.RequestApproval(me.ID, a, me)
-		if err == nil && b.Enabled(me.ID) && ap.Decision == "" && time.Now().Before(ap.ExpiresAt) {
-			err = b.Ask(ctx, ap.ID, me.ID, ap.Action+"\n"+ap.Detail, []string{"approve", "deny"}, int(ap.ExpiresAt.Sub(ap.RequestedAt).Seconds()))
-		}
 		return struct {
 			hub.Approval
 			Replayed bool `json:"replayed"`
@@ -386,5 +376,5 @@ func (h *Handler) tool(r *http.Request, me hub.Resident, name string, args json.
 		}
 		return map[string]any{"id": me.ID, "name": me.Name, "kind": me.Kind, "wake": me.Wake.Type, "unacked": unacked, "openTasks": open, "now": time.Now().UTC()}, nil
 	}
-	return h.optionalCall(r, me, name, args)
+	return nil, jsonrpc.Errorf(jsonrpc.InvalidParams, "unknown tool "+name, nil)
 }

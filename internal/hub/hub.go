@@ -378,13 +378,6 @@ func (h *Hub) NeedsYou(now time.Time) []Need {
 	return h.state.needsYou(now)
 }
 
-// PendingNeed checks one interaction without sorting the entire owner queue.
-func (h *Hub) PendingNeed(id string, now time.Time) (Need, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.state.pendingNeed(id, now)
-}
-
 func (h *Hub) Question(id string) (Question, bool) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
@@ -559,27 +552,7 @@ type DispatchInput struct {
 }
 
 func (h *Hub) Dispatch(in DispatchInput) (Task, error) {
-	return h.dispatch(in, "")
-}
-
-func (h *Hub) DispatchWithReceipt(in DispatchInput) (Task, string, error) {
-	receipt := newToken("hd_")
-	task, err := h.dispatch(in, hash(receipt))
-	return task, receipt, err
-}
-
-func (h *Hub) DispatchStatus(receipt string) (Task, bool) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	id, ok := h.onceLocked(Owner, "task.created", hash(receipt))
-	if !ok {
-		return Task{}, false
-	}
-	return *h.state.Tasks[id], true
-}
-
-func (h *Hub) dispatch(in DispatchInput, receiptHash string) (Task, error) {
-	d := Data{To: in.To, Title: in.Title, Body: in.Body, ParentID: in.ParentID, Idem: receiptHash}
+	d := Data{To: in.To, Title: in.Title, Body: in.Body, ParentID: in.ParentID}
 	return change(h, h.state.Tasks, "task.created", Owner, &d, func() error {
 		if _, err := h.residentLocked(in.To); err != nil {
 			return err
@@ -834,7 +807,6 @@ func (h *Hub) AskOwner(actor string, in AskInput, authenticated ...Resident) (Qu
 }
 
 type ApprovalInput struct {
-	Binding        string `json:"-"`
 	Action         string `json:"action"`
 	Detail         string `json:"detail"`
 	TaskID         string `json:"taskId"`
@@ -844,7 +816,7 @@ type ApprovalInput struct {
 
 func (h *Hub) RequestApproval(actor string, in ApprovalInput, authenticated ...Resident) (Approval, bool, error) {
 	var exp time.Time
-	d := Data{Binding: in.Binding, Action: in.Action, Detail: in.Detail, TaskID: in.TaskID, ExpiresAt: &exp, Idem: in.IdempotencyKey}
+	d := Data{Action: in.Action, Detail: in.Detail, TaskID: in.TaskID, ExpiresAt: &exp, Idem: in.IdempotencyKey}
 	return createOnce(h, actor, authenticated, "approval.requested", "A", h.state.Approvals, d, func() error {
 		if err := h.checkTaskAccessLocked(actor, in.TaskID); err != nil {
 			return err
@@ -862,20 +834,6 @@ func (h *Hub) RequestApproval(actor string, in ApprovalInput, authenticated ...R
 		}
 		exp = time.Now().UTC().Add(time.Duration(ttl) * time.Minute).Truncate(time.Millisecond)
 		return nil
-	})
-}
-
-// ConsumeApproval records use before delivery to prevent repeats after a lost response.
-func (h *Hub) ConsumeApproval(me Resident, id, binding string) error {
-	return h.do(func(emit func(string, string, Data) error) error {
-		if err := h.liveResidentLocked(me); err != nil {
-			return err
-		}
-		a := h.state.Approvals[id]
-		if binding == "" || a == nil || a.From != me.ID || a.binding != binding || a.Decision != "approve" || !a.ExpiresAt.After(time.Now()) {
-			return fail("forbidden", "no unused approval for this operation")
-		}
-		return emit("approval.consumed", me.ID, Data{ID: id})
 	})
 }
 

@@ -91,7 +91,6 @@ type Question struct {
 }
 
 type Approval struct {
-	binding     string
 	ID          string     `json:"id"`
 	From        string     `json:"from"`
 	TaskID      string     `json:"taskId,omitempty"`
@@ -124,7 +123,6 @@ type Message struct {
 
 // Data is the payload of every event type; each type sets the fields it needs.
 type Data struct {
-	Binding   string     `json:"binding,omitempty"`
 	ID        string     `json:"id,omitempty"`
 	Name      string     `json:"name,omitempty"`
 	Kind      string     `json:"kind,omitempty"`
@@ -328,13 +326,9 @@ func (s *State) apply(e Ev) string {
 		}
 	case "approval.requested":
 		s.bump(d.ID)
-		s.Approvals[d.ID] = &Approval{binding: d.Binding, ID: d.ID, From: e.Actor, TaskID: d.TaskID, Action: d.Action, Detail: d.Detail, RequestedAt: e.At, ExpiresAt: *d.ExpiresAt}
+		s.Approvals[d.ID] = &Approval{ID: d.ID, From: e.Actor, TaskID: d.TaskID, Action: d.Action, Detail: d.Detail, RequestedAt: e.At, ExpiresAt: *d.ExpiresAt}
 		s.recentApprovals.add(s.Approvals[d.ID], e.At, 50)
 		s.needs[d.ID] = Need{order: e.Seq, Kind: "approval", ID: d.ID, From: e.Actor, Text: withDetail(d.Action, d.Detail), At: e.At, TaskID: d.TaskID}
-	case "approval.consumed":
-		if a := s.Approvals[d.ID]; a != nil {
-			a.binding = ""
-		}
 	case "approval.decided":
 		delete(s.needs, d.ID)
 		if a := s.Approvals[d.ID]; a != nil {

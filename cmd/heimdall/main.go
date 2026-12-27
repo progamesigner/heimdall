@@ -17,7 +17,6 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/progamesigner/heimdall/internal/huginn"
 	"github.com/progamesigner/heimdall/internal/server"
 	"github.com/progamesigner/heimdall/internal/store"
 )
@@ -41,8 +40,7 @@ const usage = `usage:
   heimdall connect revoke <grant>
 
 Environment: HEIMDALL_DATA (default ~/.local/state/heimdall), HEIMDALL_OWNER_URL (default http://127.0.0.1:7842),
-HEIMDALL_OWNER_TOKEN, HEIMDALL_PUBLIC_URL, HEIMDALL_LOG_LEVEL (debug logs each MCP method).
-Optional bridge: HEIMDALL_BRIDGE (JSON file), HEIMDALL_HUGINN_TOKEN, HEIMDALL_DISPATCH_TOKEN, HEIMDALL_MUNINN_TOKEN.`
+HEIMDALL_OWNER_TOKEN, HEIMDALL_PUBLIC_URL, HEIMDALL_LOG_LEVEL (debug logs each MCP method).`
 
 func dataDir() string {
 	if d := os.Getenv("HEIMDALL_DATA"); d != "" {
@@ -143,25 +141,6 @@ func parse(fs *flag.FlagSet, args []string, want int) ([]string, error) {
 	return pos, nil
 }
 
-func bridgeConfig() (huginn.Config, error) {
-	var cfg huginn.Config
-	if path := os.Getenv("HEIMDALL_BRIDGE"); path != "" {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return cfg, fmt.Errorf("HEIMDALL_BRIDGE: %w", err)
-		}
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.DisallowUnknownFields()
-		if !json.Valid(raw) || dec.Decode(&cfg) != nil {
-			return cfg, errors.New("HEIMDALL_BRIDGE: invalid JSON or unknown field")
-		}
-	}
-	cfg.Token = env("HEIMDALL_HUGINN_TOKEN", cfg.Token)
-	cfg.DispatchToken = env("HEIMDALL_DISPATCH_TOKEN", cfg.DispatchToken)
-	cfg.Memory.Token = env("HEIMDALL_MUNINN_TOKEN", cfg.Memory.Token)
-	return cfg, nil
-}
-
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	public := fs.String("public", "127.0.0.1:7841", "address for MCP and OAuth; put this behind the tunnel")
@@ -170,6 +149,10 @@ func serve(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	// Refuse rather than silently drop access that an older configuration still promises.
+	if os.Getenv("HEIMDALL_BRIDGE") != "" {
+		return errors.New("HEIMDALL_BRIDGE is no longer supported: connect agents to Huginn and Muninn directly, then unset it (see docs/upgrade.md)")
+	}
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(env("HEIMDALL_LOG_LEVEL", "info"))); err != nil {
 		return fmt.Errorf("HEIMDALL_LOG_LEVEL: %w", err)
@@ -177,11 +160,7 @@ func serve(args []string) error {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	bridge, err := bridgeConfig()
-	if err != nil {
-		return err
-	}
-	s, err := server.Start(ctx, server.Config{Huginn: bridge, DataDir: dataDir(), PublicAddr: *public, OwnerAddr: *ownerAddr, PublicURL: *publicURL, OwnerToken: os.Getenv("HEIMDALL_OWNER_TOKEN"), Log: log})
+	s, err := server.Start(ctx, server.Config{DataDir: dataDir(), PublicAddr: *public, OwnerAddr: *ownerAddr, PublicURL: *publicURL, OwnerToken: os.Getenv("HEIMDALL_OWNER_TOKEN"), Log: log})
 	if err != nil {
 		return err
 	}

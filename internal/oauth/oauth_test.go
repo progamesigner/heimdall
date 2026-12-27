@@ -129,7 +129,7 @@ func TestRegistrationReclaimsUnconsentedClients(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := tx.Exec(`INSERT INTO oauth_grants VALUES ('grant', '0', 'app', 'app.example', 'app', 'https://hub.example/mcp', ?, NULL, NULL)`, now.UnixMilli()); err != nil {
+	if _, err := tx.Exec(`INSERT INTO oauth_grants VALUES ('grant', '0', 'app', 'app.example', 'app', 'https://hub.example/mcp', ?, NULL)`, now.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {

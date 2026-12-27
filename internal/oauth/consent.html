@@ -32,16 +32,6 @@ button,.primary{cursor:pointer;font-weight:600;text-align:center}
 button:hover,.primary:hover{box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--accent)}
 :focus-visible{outline:3px solid var(--accent);outline-offset:3px}
 select:has(option:checked:not([value="_new"]))~.new{display:none}
-fieldset{margin:1rem 0 0;padding:.75rem 1rem;border:1px solid var(--line);border-radius:.6rem;min-width:0}
-legend{font-weight:650}
-fieldset label{display:flex;align-items:center;gap:.6rem;font-weight:400;margin:.5rem 0;cursor:pointer}
-input[type=checkbox]{width:1.2rem;height:1.2rem;flex:none;accent-color:var(--accent)}
-@supports selector(select:has(option:checked)){
-  fieldset{display:none}
-  {{range $i,$r:=.Residents}}{{if index $.Tools $r.ID}}
-  select:has(option.r{{$i}}:checked)~.grant{{$i}}{display:block}
-  {{end}}{{end}}
-}
 </style>
 </head>
 <body>
@@ -73,20 +63,13 @@ Heimdall
 <label for="resident">Resident</label>
 <select id="resident" name="resident" aria-describedby="access">
 <option value="_new">Create a new resident</option>
-{{range $i,$r:=$.Residents}}<option class="r{{$i}}" value="{{.ID}}"{{if eq $.Resident .ID}} selected{{end}}>{{.Name}} ({{.ID}})</option>{{end}}
+{{range $.Residents}}<option value="{{.ID}}"{{if eq $.Resident .ID}} selected{{end}}>{{.Name}} ({{.ID}})</option>{{end}}
 </select>
 <small id="access">A new resident starts with an empty inbox. An existing resident shares its messages and tasks.</small>
 <div class="new">
 <label for="name">New resident name</label>
 <input id="name" name="name" value="{{$.Name}}" maxlength="60">
 </div>
-{{range $i,$r:=$.Residents}}{{with index $.Tools $r.ID}}
-<fieldset class="grant{{$i}}">
-<legend>Optional access for <bdi>{{$r.Name}}</bdi></legend>
-<small>Each tool applies to all aliases you authorize for this resident. Leave everything unchecked for basic access.</small>
-{{range .}}<label><input type="checkbox" name="tools.{{$r.ID}}" value="{{.}}">{{label .}}</label>{{end}}
-</fieldset>
-{{end}}{{end}}
 <label for="owner_token">Owner token</label>
 <input id="owner_token" name="owner_token" type="password" required autocomplete="off" aria-describedby="token-help">
 <small id="token-help">Run <code>heimdall owner-token</code> on the host. Keep the token private.</small>
