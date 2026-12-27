@@ -152,22 +152,32 @@ func TestSecondBurstWaitsForTheInterval(t *testing.T) {
 	}
 }
 
-func TestNoWakeWhenAckedAndRetriesOnlyServerErrors(t *testing.T) {
+// Protects against needless wakes: news acknowledged within the debounce wakes nobody.
+func TestNoWakeWhenAcked(t *testing.T) {
+	rx := newReceiver(t, nil)
+	h := start(t, withWake(func(c *server.Config) { c.Wake.MinInterval = gaps(0) }))
+	addAgent(t, h, "grok", &hub.Wake{Type: "webhook", URL: rx.URL})
+	// Keep the ack inside the debounce window even when SQLite commits are slow.
+	synctest.Test(t, func(t *testing.T) {
+		h.assign("grok", "a")
+		_, _ = h.Hub.Ack(h.agentID("grok"), []int64{h.Hub.Seq()})
+		h.Waker.Idle()
+	})
+	if rx.count() != 0 {
+		t.Fatal("woken for acknowledged news")
+	}
+}
+
+// Protects providers: a server error is retried a bounded number of times, a refusal never.
+func TestWakeRetriesOnlyServerErrors(t *testing.T) {
 	var mu sync.Mutex
 	mode := 503
 	rx := newReceiver(t, func(got) (int, any) { mu.Lock(); defer mu.Unlock(); return mode, map[string]any{} })
 	h := start(t, withWake(func(c *server.Config) {
-		c.Wake.Debounce = 60 * time.Millisecond
 		c.Wake.MinInterval = gaps(0)
 		c.Wake.Retries = 2
 	}))
 	addAgent(t, h, "grok", &hub.Wake{Type: "webhook", URL: rx.URL})
-	h.assign("grok", "a")
-	_, _ = h.Hub.Ack(h.agentID("grok"), []int64{h.Hub.Seq()})
-	time.Sleep(150 * time.Millisecond)
-	if rx.count() != 0 {
-		t.Fatal("acked before the debounce: no wake expected")
-	}
 	h.assign("grok", "b")
 	until(t, func() bool { return rx.count() == 3 })
 	h.Waker.Idle()
