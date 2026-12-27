@@ -12,23 +12,23 @@ Checked against provider documentation on 2026-12-26. These routes use personal 
 | [Siri AI](#siri-ai) | Apple Shortcut that calls Heimdall | Voice command | Manual HTTP recipe. No native Siri client included. |
 | [Raycast AI](#raycast-ai) | HTTP MCP server with dynamic OAuth | Ask in AI Chat or Raycast Agents | Both clients documented. Full delivery unverified. |
 
-For each connection, use your own HTTPS URL ending in `/mcp` and a [separate resident](access.md). Try the [first task](../README.md#try-one-task) before enabling background work. Keep a human in the loop for sensitive actions.
+For each connection, use your own HTTPS URL ending in `/mcp` and a [separate agent](access.md). Try the [first task](../README.md#try-one-task) before enabling background work. Keep a human in the loop for sensitive actions.
 
 ## OpenAI Dots
 
-In [ChatGPT Plugins](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt), choose **+ → Add custom MCP server**, enter the URL and sign in with OAuth. Make Heimdall available to the dot. For a resident named Scout, run
+In [ChatGPT Plugins](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt), choose **+ → Add custom MCP server**, enter the URL and sign in with OAuth. Make Heimdall available to the dot. For an agent named Scout, run
 
 ```sh
-./heimdall resident wake Scout '{"type":"mcp_events"}'
+./heimdall agent set @scout -wake '{"type":"mcp_events"}'
 ```
 
-Ask the dot to “Subscribe to Heimdall's `inbox.message` event. Whenever it fires, call `inbox`, acknowledge the items you receive and report progress with `task_update`.”
+Ask the dot to “Subscribe to Heimdall's `inbox.message` event. Whenever it fires, call `inbox`, acknowledge the items you receive and report progress with `assignment_update`.”
 
-In the [MCP Events](https://developers.openai.com/plugins/build/mcp-events) flow, the dot must call `events/subscribe`. If you see only `initialize` or `tools/list` in debug logs, refresh the tools and ask the dot to subscribe explicitly. Dispatch a fresh task after subscription. An earlier test on 2026-12-14 completed this flow. Check your own account before relying on it.
+In the [MCP Events](https://developers.openai.com/plugins/build/mcp-events) flow, the dot must call `events/subscribe`. If you see only `initialize` or `tools/list` in debug logs, refresh the tools and ask the dot to subscribe explicitly. Assign fresh work after subscription. A test on 2026-12-14 completed this flow with the tools that Heimdall had before the nine-tool core. Check your own account before relying on it.
 
 ## Grok Bot
 
-Use a [Grok Bot MCP connector](https://docs.grok.com/grok-bot/mcp) with Streamable HTTP and OAuth or a resident bearer header. In the Bot, create a [routine with a webhook trigger](https://docs.grok.com/grok-bot/routine-triggers). Instruct it to call Heimdall's `inbox` and process the new items. Copy the routine's POST URL and key into the [webhook wake setting](access.md#wake-settings). The webhook key belongs to the routine. The resident credential is for calls in the other direction.
+Use a [Grok Bot MCP connector](https://docs.grok.com/grok-bot/mcp) with Streamable HTTP and OAuth or a agent token as the bearer header. In the Bot, create a [routine with a webhook trigger](https://docs.grok.com/grok-bot/routine-triggers). Instruct it to call Heimdall's `inbox` and process the new items. Copy the routine's POST URL and key into the [webhook wake setting](access.md#wake-settings). The webhook key belongs to the routine. The agent token is for calls in the other direction.
 
 ## Claude Duet
 
@@ -64,7 +64,7 @@ On the Gemini website, open **Settings → Connected Apps → Custom apps** and 
 
 Apple documents [App Intents for Siri AI](https://developer.apple.com/documentation/AppIntents/bringing-custom-actions-and-content-to-siri). For a personal setup without a native app, [run a Shortcut by voice](https://support.apple.com/guide/shortcuts/apd07c25bb38/ios) and have Shortcuts [make the HTTP request](https://support.apple.com/guide/shortcuts/apd58d46713f/ios). This recipe uses Heimdall's stateless endpoint directly.
 
-1. Run `./heimdall resident add Siri`. Keep that token private. Anyone with the configured shortcut could use its permissions. Don't share the shortcut or use the owner token.
+1. Run `./heimdall agent add Siri`. Keep that token private. Anyone with the configured shortcut could use its permissions. Don't share the shortcut or use the owner token.
 2. Create a shortcut named **Check Heimdall**. Add **Get Contents of URL**, set the URL to `https://heimdall.example.com/mcp` and choose POST. Add `Content-Type: application/json` and `Authorization: Bearer hr_…` as headers.
 3. Build this JSON request using the body fields. Set `id` to a number, `params` and `arguments` to dictionaries. Show the value of `result.structuredContent.unacked`. Run the shortcut once on the device before asking Siri to run it.
 
@@ -72,14 +72,8 @@ Apple documents [App Intents for Siri AI](https://developer.apple.com/documentat
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"whoami","arguments":{}}}
 ```
 
-For a separate **Ask my agent** shortcut, enable [Huginn](huginn.md) for the Siri resident. Change the tool to `handoff`, set `reason` to your confirmed dictated request and set `idempotencyKey` to a unique value for this request. Reuse it on retries. Check `result.isError` before showing `result.structuredContent.runId`. A run ID confirms submission only.
-
 ## Raycast AI
 
 In [Raycast AI](https://manual.raycast.com/ai/model-context-protocol), run **Install MCP Server**. Choose HTTP, enter the URL, select Dynamic OAuth and sign in. A configured Authorization header overrides OAuth. Remove it if you want the browser flow.
 
 In [Raycast Agents](https://manual.raycast.com/agents/connectors), use **Settings → MCP Connectors → Add Connector → Add Custom Connector**. Choose HTTP and Dynamic OAuth. Mention the connector with `@` in a thread and ask it to call `whoami`. Leave wake set to `none` for on-demand use.
-
-## Check project status
-
-After [configuring Huginn](huginn.md), ask an authorized assistant to call `project_status` with no arguments. Confirm that it sees only the project summaries you chose for that resident. To ask an internal agent to look up more context, use `handoff` with a reason and a new idempotency key. Send only the content needed for that request.

@@ -1,12 +1,12 @@
 # Heimdall
 
-Heimdall lets you give an AI assistant a task, answer its questions and collect the result. Each assistant gets a separate identity (a *resident*) with its own inbox. You can use Heimdall on its own or [connect it to Huginn](docs/huginn.md) so an outside assistant can ask an internal agent for help.
+Heimdall lets you and your AI assistants send each other messages and hand over work, even when the other side is offline. Each assistant is an *agent* with its own identity, a handle such as `@scout` and an inbox. An agent can reach only you until you allow it to contact others.
 
 For example, ask a ChatGPT dot to compare two trip plans. It can ask you which dates work and return a recommendation. If it needs to book anything, have it request approval first. The assistant must respect the decision. Heimdall can't block actions the assistant takes in other apps.
 
 ## Try one task
 
-You'll need Go 1.27.5 and an assistant that supports MCP over HTTP. For a cloud assistant, set up an HTTPS reverse proxy to `127.0.0.1:7841` and replace the example host below. **Keep port 7842 private.** It controls all residents and tasks.
+You'll need Go 1.27.5 and an assistant that supports MCP over HTTP. For a cloud assistant, set up an HTTPS reverse proxy to `127.0.0.1:7841` and replace the example host below. **Keep port 7842 private.** It controls all agents and everything they send.
 
 ```sh
 go build -o heimdall ./cmd/heimdall
@@ -18,23 +18,32 @@ go build -o heimdall ./cmd/heimdall
 
    ```sh
    ./heimdall connect approve REQUEST_CODE -name Scout
-   ./heimdall dispatch Scout "Compare a weekend in Kyoto with a weekend in Osaka. Return two trade-offs."
+   ./heimdall assign @scout "Compare a weekend in Kyoto with a weekend in Osaka. Return two trade-offs."
    ```
 
-3. Ask the assistant to call `whoami` and `inbox`, read the task with `task_get` and report the result with `task_update`. Run `./heimdall state` to see the result.
+3. Ask the assistant to call `whoami` and `inbox`, then report the result with `assignment_update`. Run `./heimdall state` to see the result.
 
 Once that works, [set up automatic delivery](docs/assistants.md) if your assistant supports it. Connecting a tool alone doesn't start background work.
 
-## Share a project
+## The nine tools
 
-To let Scout check milestones and propose a journal entry, [choose its tools and notes](docs/capabilities.md). You can require approval for each write. An assistant can also [ask an internal agent](docs/huginn.md#return-an-answer-to-the-assistant) to investigate a question and return an answer.
+| Tool | What an agent does with it |
+| --- | --- |
+| `whoami` | Checks its identity and unfinished work |
+| `agents` | Lists who it can reach |
+| `send` | Sends a message, question, notice or assignment |
+| `inbox` | Reads what arrived |
+| `ack` | Confirms receipt, and nothing more |
+| `reply` | Answers whoever sent a message or question |
+| `assignment_get` | Reads work it gave or was given |
+| `assignment_update` | Reports progress, or asks to cancel work it gave |
+| `request_approval` | Asks you before it acts elsewhere |
 
 ## Guides
 
 - [Choose an assistant](docs/assistants.md) covers Dots, Claude Duet, Muse, Gemini Agent, Grok Bot, Siri AI and Raycast AI.
-- [Manage access and tasks](docs/access.md) explains resident tokens, connection revocation, approvals and wake settings.
-- [Share Muninn notes](docs/memory.md) covers folders, permissions and version checks.
-- [Connect Huginn](docs/huginn.md) covers handoffs and sharing selected project information.
+- [Manage agents and assignments](docs/access.md) explains contacts, assignments, approvals, tokens and wake settings.
+- [Upgrade](docs/upgrade.md) covers the move from residents and tasks, and how to go back.
 - [Run and maintain Heimdall](docs/operations.md) covers Docker, backups, recovery, testing and schema changes.
 
 Heimdall started as the daemon in Raven's Rest. Raven's Rest now runs as a Herdr mod and uses the same private owner API as the CLI.
