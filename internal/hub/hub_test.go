@@ -694,6 +694,54 @@ func TestRemovalFailsUnfinishedWork(t *testing.T) {
 	}
 }
 
+// Protects the owner's list: removing an agent ends the questions nobody could answer any more, and
+// everything else it left there can still be cleared.
+func TestRemovalLeavesNothingStuckWithTheOwner(t *testing.T) {
+	h := newHub(t)
+	a, b := h.add("a"), h.add("b")
+	ask := func(from, content string) string {
+		return h.send(from, hub.SendInput{To: []string{"@owner"}, Type: "question", Content: content}).ID
+	}
+	answered, open, other := ask(b, "answered"), ask(b, "open"), ask(a, "other")
+	if _, err := h.Reply(hub.Owner, hub.ReplyInput{MessageID: answered, Content: "yes"}); err != nil {
+		t.Fatal(err)
+	}
+	notice := h.send(b, hub.SendInput{To: []string{"@owner"}, Type: "notice", Title: "done"}).ID
+	approval, err := h.RequestApproval(b, hub.ApprovalInput{Action: "pay"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := h.assign(hub.Owner, b)
+	if _, err := h.UpdateAssignment(b, hub.AssignmentUpdate{AssignmentID: work, Status: "waiting", Note: "why"}); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "remove", h.RemoveAgent(b), "")
+	for range 2 {
+		if got := h.needs(); !slices.Equal(got, []string{"question", "notice", "approval", "assignment.failed"}) || h.Snapshot(time.Now()).NeedsYou[0].ID != other {
+			t.Fatalf("needs %v", got)
+		}
+		for _, m := range h.Snapshot(time.Now()).Messages {
+			if m.Dismissed != (m.ID == open) {
+				t.Errorf("%s dismissed: %v", m.ID, m.Dismissed)
+			}
+		}
+		h = h.restart()
+	}
+	seq := h.Seq()
+	expect(t, "dismissing the ended question", h.Dismiss(open), "")
+	if h.Seq() != seq {
+		t.Fatal("ended a question twice")
+	}
+	expect(t, "notice", h.Dismiss(notice), "")
+	_, err = h.DecideApproval(approval.ID, "deny", time.Now())
+	expect(t, "approval", err, "")
+	_, err = h.UpdateAssignment(hub.Owner, hub.AssignmentUpdate{AssignmentID: work, Status: "cancelled"})
+	expect(t, "failed work", err, "")
+	if got := h.needs(); !slices.Equal(got, []string{"question"}) {
+		t.Fatalf("needs %v", got)
+	}
+}
+
 // Protects against a half-done removal: the agent and its work change together or not at all.
 func TestRemovalIsAtomic(t *testing.T) {
 	h := newHub(t)

@@ -32,6 +32,8 @@ An agent keeps its generated ID for good. Its handle is unique among active agen
 
 Removing an agent also ends the work it had not finished. Each of those assignments becomes `failed`, and whoever gave it is told once in their inbox, or in `./heimdall state` if that was you. You can't reopen such an assignment. Give the work to another agent instead, and set the old one to `cancelled` if you want it off your list. Work that the removed agent had given to others stays open.
 
+Questions it asked you that you had not answered are dismissed, because no one is left to read the answer. Its notices stay until you dismiss them, and its approval requests until you decide them or they expire.
+
 ## Let agents reach each other
 
 An agent can always write to you as `@owner`. To reach another agent it needs your permission, in one direction and at one of two levels.

@@ -623,9 +623,11 @@ func (s *state) needsYou(now time.Time) []Need {
 			out = append(out, n)
 		}
 	}
-	slices.SortFunc(out, func(a, b Need) int { return cmp.Compare(a.order, b.order) })
+	slices.SortFunc(out, inOrder)
 	return out
 }
+
+func inOrder(a, b Need) int { return cmp.Compare(a.order, b.order) }
 
 // recent holds the last changed records, newest last, by log order.
 type recent[T any] []*T

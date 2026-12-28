@@ -138,11 +138,11 @@ func (h *Hub) record(actor string, prepare func(s *state) (string, *Data, error)
 	raw, err := h.store.Append(ctx, typ, actor, d, func(tx *sql.Tx) error {
 		if typ == "agent.removed" {
 			for _, u := range s.abandoned(d.ID) {
-				e, err := store.AppendTx(ctx, tx, "assignment.updated", actor, u)
+				e, err := store.AppendTx(ctx, tx, u.Type, actor, u.D)
 				if err != nil {
 					return err
 				}
-				more = append(more, Ev{Seq: e.Seq, At: e.At, Type: e.Type, Actor: actor, D: u})
+				more = append(more, Ev{Seq: e.Seq, At: e.At, Type: e.Type, Actor: actor, D: u.D})
 			}
 			return store.Disconnect(tx, d.ID)
 		}
@@ -363,8 +363,9 @@ func (s *state) assignmentFor(actor, id string) (*Assignment, error) {
 
 func oldest(a, b Assignment) int { return a.CreatedAt.Compare(b.CreatedAt) }
 
-// abandoned returns the updates that fail an agent's unfinished work when it is removed.
-func (s *state) abandoned(id string) []Data {
+// abandoned returns the events that end what only a removed agent could finish: they fail the work
+// it was doing and dismiss the questions it asked the owner.
+func (s *state) abandoned(id string) []Ev {
 	var work []Assignment
 	for _, a := range s.open[id] {
 		if a.To == id {
@@ -373,9 +374,19 @@ func (s *state) abandoned(id string) []Data {
 	}
 	slices.SortFunc(work, oldest)
 	note := "the agent doing this work was removed"
-	out := make([]Data, len(work))
-	for i, a := range work {
-		out[i] = Data{ID: a.ID, Status: "failed", Note: &note}
+	var out []Ev
+	for _, a := range work {
+		out = append(out, Ev{Type: "assignment.updated", D: Data{ID: a.ID, Status: "failed", Note: &note}})
+	}
+	var asked []Need
+	for _, n := range s.needs {
+		if n.Kind == "question" && n.From == id {
+			asked = append(asked, n)
+		}
+	}
+	slices.SortFunc(asked, inOrder)
+	for _, n := range asked {
+		out = append(out, Ev{Type: "message.dismissed", D: Data{ID: n.ID}})
 	}
 	return out
 }
@@ -557,8 +568,8 @@ func (h *Hub) RotateToken(address string) (string, error) {
 	return token, err
 }
 
-// RemoveAgent ends an agent with its connections and callbacks, and fails the work it had not
-// finished. Its history stays under its ID.
+// RemoveAgent ends an agent with its connections and callbacks, fails the work it had not
+// finished and dismisses its open questions to the owner. Its history stays under its ID.
 func (h *Hub) RemoveAgent(address string) error {
 	_, err := h.changeAgent(address, "agent.removed", func(_ *state, id string) (*Data, error) { return &Data{ID: id}, nil })
 	return err

@@ -65,6 +65,8 @@ func TestReplayRebuildsTheLiveState(t *testing.T) {
 	h.RecordWake(a, "webhook", true, "HTTP 204")
 	_, err = h.Send(a, SendInput{To: []string{gone}, Type: "assignment", Title: "y", IdempotencyKey: "gone"})
 	must(err)
+	_, err = h.Send(gone, SendInput{To: []string{"@owner"}, Type: "question", Content: "still there?"})
+	must(err)
 	must(h.RemoveAgent(gone))
 
 	types := map[string]bool{}
