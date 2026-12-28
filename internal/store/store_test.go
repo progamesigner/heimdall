@@ -42,18 +42,19 @@ func TestOpenRefusesAnotherSchema(t *testing.T) {
 }
 
 func TestReplayStopsOnVisitorErrorAndReleasesConnection(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	s, err := Open(ctx, filepath.Join(t.TempDir(), "replay.db"))
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "replay.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
 	for i := range 3 {
-		if _, err := s.Append(ctx, "test", "owner", i, nil); err != nil {
+		if _, err := s.Append(t.Context(), "test", "owner", i, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// A leaked connection would block the read below, so only the reads are timed, not the disk.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	stop := errors.New("stop")
 	var visited []int64
 	err = s.Replay(ctx, 1, func(e Event) error {
