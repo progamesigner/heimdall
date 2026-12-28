@@ -134,6 +134,7 @@ type Data struct {
 	Wake         *Wake             `json:"wake,omitempty"`
 	TokenHash    string            `json:"tokenHash,omitempty"`
 	To           []string          `json:"to,omitempty"`
+	Addressed    []string          `json:"addressed,omitempty"` // To as the sender wrote it, with a key
 	Title        string            `json:"title,omitempty"`
 	Content      string            `json:"content,omitempty"`
 	Options      []string          `json:"options,omitempty"`

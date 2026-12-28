@@ -619,6 +619,7 @@ func (h *Hub) create(actor, prefix string, prepare func(s *state) (string, *Data
 func sameWrite(first Ev, typ string, d Data) bool {
 	f := first.D
 	f.ID, f.ExpiresAt, d.ExpiresAt = "", nil, nil
+	f.To, d.To = nil, nil // Addressed has what the sender wrote; what a handle means can change
 	return first.Type == typ && reflect.DeepEqual(f, d)
 }
 
@@ -643,7 +644,6 @@ func (h *Hub) Send(actor string, in SendInput) (Receipt, error) {
 	if assign {
 		prefix, typ = "T", "assignment.created"
 	}
-	named := map[string]string{} // ID -> how the sender wrote it, so a refusal reveals no ID
 	return h.create(actor, prefix, func(s *state) (string, *Data, error) {
 		if len(in.To) == 0 || len(in.To) > 20 {
 			return "", nil, fail("invalid", "to needs 1 to 20 recipients")
@@ -652,16 +652,13 @@ func (h *Hub) Send(actor string, in SendInput) (Receipt, error) {
 		if len(in.Options) > 0 {
 			d.Options = in.Options
 		}
-		for _, address := range in.To {
-			id, ok := s.resolve(address)
-			if !ok {
-				return "", nil, unreachable(address)
+		if d.Idem != "" {
+			for _, address := range in.To {
+				d.Addressed = append(d.Addressed, strings.TrimPrefix(strings.ToLower(address), "@"))
 			}
-			d.To = append(d.To, id)
-			named[id] = address
+			slices.Sort(d.Addressed)
+			d.Addressed = slices.Compact(d.Addressed)
 		}
-		slices.Sort(d.To)
-		d.To = slices.Compact(d.To)
 		return typ, d, nil
 	}, func(s *state, d *Data) error {
 		var about *Assignment
@@ -671,11 +668,19 @@ func (h *Hub) Send(actor string, in SendInput) (Receipt, error) {
 				return err
 			}
 		}
-		for _, id := range d.To {
-			if err := s.mayReach(actor, id, named[id], assign, about); err != nil {
+		// In the order written, so which recipient is refused first says nothing about the others.
+		for _, address := range in.To {
+			id, ok := s.resolve(address)
+			if !ok {
+				return unreachable(address)
+			}
+			if err := s.mayReach(actor, id, address, assign, about); err != nil {
 				return err
 			}
+			d.To = append(d.To, id)
 		}
+		slices.Sort(d.To)
+		d.To = slices.Compact(d.To)
 		return checkSend(actor, d)
 	})
 }

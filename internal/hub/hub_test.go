@@ -295,7 +295,68 @@ func TestWhatNeedsTheOwner(t *testing.T) {
 	expect(t, "dismissing the answer", h.Dismiss(r.ID), "")
 }
 
+// Protects isolation: no refusal tells an agent whether a handle it may not reach is in use.
+func TestRefusalsDoNotRevealHandles(t *testing.T) {
+	h := newHub(t)
+	a := h.add("a")
+	h.add("taken")
+	h.send(a, hub.SendInput{To: []string{"@owner"}, Content: "x", IdempotencyKey: "used"})
+	for name, in := range map[string]hub.SendInput{
+		"plain":              {Content: "x"},
+		"unknown assignment": {Content: "x", AssignmentID: "T-999"},
+		"used key":           {Content: "x", IdempotencyKey: "used"},
+		"unknown type":       {Type: "x"},
+		"two recipients":     {To: []string{"@nobody"}, Content: "x"},
+		"original recipient": {To: []string{"@owner"}, Content: "x", IdempotencyKey: "used"},
+	} {
+		refusal := func(handle string) string {
+			probe := in
+			probe.To = append([]string{handle}, in.To...)
+			_, err := h.Send(a, probe)
+			if err == nil {
+				t.Fatalf("%s: reached %s", name, handle)
+			}
+			return strings.ReplaceAll(err.Error(), handle, "@x")
+		}
+		if taken, free := refusal("@taken"), refusal("@free"); taken != free {
+			t.Errorf("%s: %q for a handle in use, %q for a free one", name, taken, free)
+		}
+	}
+}
+
 // ---- retries ----
+
+// Protects retries: what happened to the recipient since does not hide that the first try worked.
+func TestRetryAfterTheRecipientChanged(t *testing.T) {
+	h := newHub(t)
+	a, b, c := h.add("a"), h.add("b"), h.add("c")
+	h.allow(a, b, hub.CanAssign)
+	h.allow(a, c, hub.CanAssign)
+	work := func(to ...string) hub.SendInput {
+		return hub.SendInput{To: to, Type: "assignment", Title: "x", IdempotencyKey: "for " + to[0]}
+	}
+	toB, toC := h.send(a, work("@b")).ID, h.send(a, work("@c")).ID
+	expect(t, "remove", h.RemoveAgent(b), "")
+	renamed := "d"
+	if _, err := h.UpdateAgent(c, hub.AgentInput{Handle: &renamed}); err != nil {
+		t.Fatal(err)
+	}
+	h.add("c")
+	h = h.restart()
+	seq := h.Seq()
+	for to, id := range map[string]string{"@b": toB, "@c": toC} {
+		if r, err := h.Send(a, work(to)); err != nil || r.ID != id || !r.Replayed {
+			t.Errorf("retry to %s: %+v %v", to, r, err)
+		}
+	}
+	changed := work("@b")
+	changed.To = []string{"@d"}
+	_, err := h.Send(a, changed)
+	expect(t, "same key, other recipient", err, "conflict")
+	if h.Seq() != seq {
+		t.Fatal("a retry recorded something")
+	}
+}
 
 // Protects against duplicated work: a retry returns the first ID, even after a restart, and a
 // key reused for something else is refused.
