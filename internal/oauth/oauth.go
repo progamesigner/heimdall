@@ -633,9 +633,9 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 		s.consentPage(w, r, http.StatusUnauthorized, &snapshot, "Incorrect owner token. Check the token on the machine running Heimdall and try again.")
 		return
 	}
-	agent, name := r.PostForm.Get("agent"), ""
-	if agent == "" || agent == "_new" {
-		agent, name = "", strings.TrimSpace(r.PostForm.Get("name"))
+	agent, name := strings.TrimSpace(r.PostForm.Get("agent")), ""
+	if agent == "" {
+		name = strings.TrimSpace(r.PostForm.Get("name"))
 	}
 	if err := s.Approve(id, agent, name); err != nil {
 		s.consentPage(w, r, http.StatusBadRequest, &snapshot, err.Error())

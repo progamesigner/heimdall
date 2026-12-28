@@ -14,7 +14,7 @@ Pick one command. Substitute the full `ar_…` request ID shown in the browser f
 ./heimdall connect deny REQUEST_CODE
 ```
 
-The first command creates an agent. The second lets this client act as the existing Scout. If you omit both flags, Heimdall creates an agent named after the client. In the Raven's Rest mod, use `a` to create an agent or `s` to connect as the selected one. You can also use the owner token on the consent page if you control and trust the host.
+The first command creates an agent. The second lets this client act as the existing Scout. If you omit both flags, Heimdall creates an agent named after the client. In the Raven's Rest mod, use `a` to create an agent or `s` to connect as the selected one. You can also use the owner token on the consent page if you control and trust the host. Type the handle of an existing agent there, or leave it empty to create one. The page lists no agents, because anyone can open it.
 
 Keep the browser open. After approval it has 15 minutes to continue. Access tokens last one hour. Heimdall replaces each refresh token on use and revokes the connection if someone reuses an old one.
 

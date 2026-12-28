@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/progamesigner/heimdall/internal/hub"
 )
 
 type consentFlow struct {
@@ -99,7 +101,7 @@ func TestOwnerTokenFormStaysAvailable(t *testing.T) {
 		t.Fatalf("form: %d %s", page.Code, body)
 	}
 	csrf := f.s.reqs[req.ID].csrf
-	form := url.Values{"request": {req.ID}, "csrf": {csrf}, "owner_token": {"owner"}, "agent": {"_new"}, "name": {"app"}, "action": {"approve"}}
+	form := url.Values{"request": {req.ID}, "csrf": {csrf}, "owner_token": {"owner"}, "agent": {""}, "name": {"app"}, "action": {"approve"}}
 	r := httptest.NewRequest("POST", "https://hub.example/oauth/authorize", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
@@ -177,7 +179,7 @@ func TestRetryKeepsIdentityButClearsToken(t *testing.T) {
 	f.authorize(t)
 	req := onlyPending(t, f.s)
 	form := url.Values{"request": {req.ID}, "csrf": {f.s.reqs[req.ID].csrf}, "action": {"approve"},
-		"agent": {"_new"}, "name": {"Work & notes"}, "owner_token": {"wrong-token"}}
+		"agent": {""}, "name": {"Work & notes"}, "owner_token": {"wrong-token"}}
 	r := httptest.NewRequest("POST", "/oauth/authorize", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
@@ -186,5 +188,47 @@ func TestRetryKeepsIdentityButClearsToken(t *testing.T) {
 	if w.Code != http.StatusUnauthorized || !strings.Contains(body, `value="Work &amp; notes"`) ||
 		strings.Contains(body, "wrong-token") || !strings.Contains(body, `role="alert"`) {
 		t.Fatal("retry should show an accessible error and restore only non-secret fields")
+	}
+}
+
+// Protects who your agents are: anyone can open the consent page, so it names none of them.
+func TestConsentPageNamesNoAgents(t *testing.T) {
+	f := newConsentFlow(t)
+	f.s.cfg.OwnerToken = "owner"
+	secret, _, err := f.s.hub.AddAgent(hub.AgentInput{Name: ptr("Hidden Name"), Handle: ptr("hidden-handle")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc := f.authorize(t).Header().Get("Location")
+	req := onlyPending(t, f.s)
+	post := func(token, agent string) *httptest.ResponseRecorder {
+		form := url.Values{"request": {req.ID}, "csrf": {f.s.reqs[req.ID].csrf}, "action": {"approve"}, "agent": {agent}, "name": {"app"}, "owner_token": {token}}
+		r := httptest.NewRequest("POST", "https://hub.example/oauth/authorize", strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		f.mux.ServeHTTP(w, r)
+		return w
+	}
+	taken, free := post("wrong", "@hidden-handle"), post("wrong", "@absent-handle")
+	if taken.Code != 401 || strings.ReplaceAll(taken.Body.String(), "hidden-handle", "absent-handle") != free.Body.String() {
+		t.Error("a wrong token reveals whether a handle is in use")
+	}
+	for name, w := range map[string]*httptest.ResponseRecorder{
+		"waiting page": f.get(loc), "form": f.get("/oauth/authorize/approve?request=" + req.ID), "wrong token": post("wrong", ""),
+	} {
+		for _, private := range []string{secret.ID, secret.Name, secret.Handle} {
+			if strings.Contains(w.Body.String(), private) {
+				t.Errorf("%s shows %q", name, private)
+			}
+		}
+	}
+	if w := post("owner", "@typo"); w.Code != 400 || !strings.Contains(w.Body.String(), "@typo") || len(f.s.hub.Agents()) != 1 {
+		t.Fatalf("a mistyped handle: %d %s", w.Code, w.Body.String())
+	}
+	if w := post("owner", " @hidden-handle "); w.Code != http.StatusFound || !strings.HasPrefix(w.Header().Get("Location"), "https://app.example/cb?") {
+		t.Fatalf("approve: %d %s", w.Code, w.Body.String())
+	}
+	if grants, err := f.s.Grants(); err != nil || len(grants) != 1 || grants[0].Agent != secret.ID {
+		t.Fatalf("grants %+v %v", grants, err)
 	}
 }

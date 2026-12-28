@@ -4,8 +4,6 @@ import (
 	_ "embed"
 	"html/template"
 	"net/http"
-
-	"github.com/progamesigner/heimdall/internal/hub"
 )
 
 type pageData struct {
@@ -16,7 +14,6 @@ type pageData struct {
 	Waiting bool
 	Request *Request
 	CSRF    string
-	Agents  []hub.Agent
 }
 
 //go:embed consent.html
@@ -37,6 +34,7 @@ func (s *Server) page(w http.ResponseWriter, status int, d pageData) {
 	}
 }
 
+// consentPage must not list agents: anyone who can reach this server can open it.
 func (s *Server) consentPage(w http.ResponseWriter, r *http.Request, status int, req *Request, errMsg string) {
 	name := req.ClientName
 	if r.PostForm.Has("name") {
@@ -44,6 +42,6 @@ func (s *Server) consentPage(w http.ResponseWriter, r *http.Request, status int,
 	}
 	s.page(w, status, pageData{
 		Title: "Choose an identity", Error: errMsg, Request: req, CSRF: req.csrf,
-		Name: name, Agent: r.PostForm.Get("agent"), Agents: s.hub.Agents(),
+		Name: name, Agent: r.PostForm.Get("agent"),
 	})
 }

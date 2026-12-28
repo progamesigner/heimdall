@@ -24,14 +24,14 @@ small,.hint{display:block;color:var(--muted);font-size:.9rem}
 .code{font-weight:bold;letter-spacing:.12em;color:var(--accent);font-size:1.5rem}
 .command{display:block;border:1px solid var(--line);padding:.75rem;border-radius:.6rem;font-size:.9rem}
 label{display:block;font-weight:600;margin-top:1rem}
-input,select,button,.primary{font:inherit;color:inherit;background:var(--card);border:1px solid var(--muted);border-radius:.6rem;padding:.65rem .9rem}
-input,select{width:100%;margin:.35rem 0}
+input,button,.primary{font:inherit;color:inherit;background:var(--card);border:1px solid var(--muted);border-radius:.6rem;padding:.65rem .9rem}
+input{width:100%;margin:.35rem 0}
 button,.primary{cursor:pointer;font-weight:600;text-align:center}
 .primary{background:var(--accent);color:var(--card);border-color:var(--accent);text-decoration:none;flex:auto}
 .actions{margin:1.25rem 0 .75rem}
 button:hover,.primary:hover{box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--accent)}
 :focus-visible{outline:3px solid var(--accent);outline-offset:3px}
-select:has(option:checked:not([value="_new"]))~.new{display:none}
+#agent:not(:placeholder-shown)~.new{display:none}
 </style>
 </head>
 <body>
@@ -60,12 +60,9 @@ Heimdall
 <div class="actions">
 <a class="primary" href="/oauth/authorize/approve?request={{.ID}}">Choose access with owner token</a>
 {{else}}
-<label for="agent">Agent</label>
-<select id="agent" name="agent" aria-describedby="access">
-<option value="_new">Create a new agent</option>
-{{range $.Agents}}<option value="{{.ID}}"{{if eq $.Agent .ID}} selected{{end}}>{{.Name}} (@{{.Handle}})</option>{{end}}
-</select>
-<small id="access">A new agent starts with an empty inbox and can reach only you. An existing agent shares its messages, assignments and contacts.</small>
+<label for="agent">Existing agent (optional)</label>
+<input id="agent" name="agent" value="{{$.Agent}}" placeholder="@handle" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="access">
+<small id="access">Leave this empty to create a new agent. Run <code>heimdall state</code> on the host to see handles. A new agent starts with an empty inbox and can reach only you. An existing agent shares its messages, assignments and contacts.</small>
 <div class="new">
 <label for="name">New agent name</label>
 <input id="name" name="name" value="{{$.Name}}" maxlength="60">

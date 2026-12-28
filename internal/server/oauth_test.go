@@ -127,7 +127,7 @@ func field(page, name string) string {
 
 func approveInBrowser(t *testing.T, h *harness, request, csrf string, form url.Values) *url.URL {
 	t.Helper()
-	f := url.Values{"request": {request}, "csrf": {csrf}, "action": {"approve"}, "owner_token": {h.OwnerToken}, "agent": {"_new"}, "name": {"ChatGPT"}}
+	f := url.Values{"request": {request}, "csrf": {csrf}, "action": {"approve"}, "owner_token": {h.OwnerToken}, "agent": {""}, "name": {"ChatGPT"}}
 	for k, v := range form {
 		f[k] = v
 	}
