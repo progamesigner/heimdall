@@ -53,3 +53,5 @@ go test -race ./...
 ```
 
 The whole database schema is in [schema.sql](../internal/store/schema.sql). If you change it, raise `schemaVersion` in [store.go](../internal/store/store.go). There are no migrations. Heimdall refuses a database or backup with any other schema version and leaves the file unchanged, so start with a new data directory.
+
+The tool names from before the nine-tool core, such as `task_get` and `task_update`, have no aliases. Clients that used them get `unknown tool` and must refresh their tools. The Huginn and Muninn bridge is gone too, and its `HEIMDALL_BRIDGE`, `HEIMDALL_HUGINN_TOKEN`, `HEIMDALL_DISPATCH_TOKEN` and `HEIMDALL_MUNINN_TOKEN` settings are ignored.

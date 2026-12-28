@@ -14,6 +14,8 @@ Checked against provider documentation on 2026-12-26. These routes use personal 
 
 For each connection, use your own HTTPS URL ending in `/mcp` and a [separate agent](access.md). Try the [first task](../README.md#try-one-task) before enabling background work. Keep a human in the loop for sensitive actions.
 
+Heimdall carries messages and assignments only. It has no memory or notes tools, so connect an assistant to its notes service, such as Muninn, directly. Check that the assistant can read and write only the notes you intend before giving it work that depends on them.
+
 ## OpenAI Dots
 
 In [ChatGPT Plugins](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt), choose **+ → Add custom MCP server**, enter the URL and sign in with OAuth. Make Heimdall available to the dot. For an agent named Scout, run
