@@ -37,7 +37,7 @@ func TestReplayRebuildsTheLiveState(t *testing.T) {
 	b := add("b", nil)
 	gone := add("gone", &Wake{Type: "webhook", URL: "https://g.example", Bearer: "s"})
 	rename := "renamed"
-	_, err = h.UpdateAgent(a, AgentInput{Handle: &rename, Description: &rename, Contacts: map[string]string{b: CanAssign, gone: CanMessage}})
+	_, err = h.UpdateAgent(a, AgentInput{Handle: &rename, Description: &rename, Contacts: map[string]string{b: CanAssign, gone: CanAssign}})
 	must(err)
 	_, err = h.RotateToken(b)
 	must(err)
@@ -63,6 +63,8 @@ func TestReplayRebuildsTheLiveState(t *testing.T) {
 	_, err = h.Ack(b, []int64{page.Items[0].Seq})
 	must(err)
 	h.RecordWake(a, "webhook", true, "HTTP 204")
+	_, err = h.Send(a, SendInput{To: []string{gone}, Type: "assignment", Title: "y", IdempotencyKey: "gone"})
+	must(err)
 	must(h.RemoveAgent(gone))
 
 	types := map[string]bool{}

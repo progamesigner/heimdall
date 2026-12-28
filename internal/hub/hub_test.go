@@ -630,6 +630,144 @@ func TestRemovedAgentLeavesNothingToItsNamesake(t *testing.T) {
 	}
 }
 
+// Protects delegated work: removing its assignee fails it once and tells whoever gave it.
+func TestRemovalFailsUnfinishedWork(t *testing.T) {
+	h := newHub(t)
+	a, b, c := h.add("a"), h.add("b"), h.add("c")
+	h.allow(a, b, hub.CanAssign)
+	h.allow(b, c, hub.CanAssign)
+	give := func(from, key string) string {
+		return h.send(from, hub.SendInput{To: []string{b}, Type: "assignment", Title: key, IdempotencyKey: key}).ID
+	}
+	update := func(actor, id, status string) error {
+		_, err := h.UpdateAssignment(actor, hub.AssignmentUpdate{AssignmentID: id, Status: status, Note: "why"})
+		return err
+	}
+	queued, waiting, done, owned, given := give(a, "queued"), give(a, "waiting"), give(a, "done"), give(hub.Owner, "owned"), h.assign(b, c)
+	for id, status := range map[string]string{waiting: "waiting", done: "completed"} {
+		expect(t, status, update(b, id, status), "")
+	}
+	expect(t, "ask to cancel", update(a, waiting, "cancelled"), "")
+	before := len(h.items(a))
+	var heard []hub.Note
+	h.On(func(n hub.Note) { heard = append(heard, n) })
+
+	expect(t, "remove", h.RemoveAgent(b), "")
+	seq := h.Seq()
+	expect(t, "remove again", h.RemoveAgent(b), "not_found")
+	expect(t, "late report", update(b, queued, "completed"), "not_found")
+	expect(t, "reopen work nobody can do", update(hub.Owner, queued, "queued"), "conflict")
+	if h.Seq() != seq {
+		t.Fatal("a refused command was recorded")
+	}
+	if len(heard) != 2 || heard[0].Recipient != a || heard[1].Recipient != a {
+		t.Fatalf("listeners heard %+v", heard)
+	}
+
+	check := func() {
+		t.Helper()
+		for id, want := range map[string]string{queued: "failed", waiting: "failed", done: "completed", owned: "failed", given: "queued"} {
+			if got, err := h.Assignment(hub.Owner, id); err != nil || got.Status != want {
+				t.Errorf("%s is %q, want %q (%v)", id, got.Status, want, err)
+			}
+		}
+		news := h.items(a)[before:]
+		if len(news) != 2 || news[0].Assignment.ID != queued || news[1].Assignment.ID != waiting {
+			t.Fatalf("delegator reads %+v", news)
+		}
+		for _, item := range news {
+			if item.Kind != "assignment_update" || item.Content != "failed: the agent doing this work was removed" {
+				t.Errorf("delegator reads %+v", item)
+			}
+		}
+		if got := h.needs(); !slices.Equal(got, []string{"assignment.failed"}) {
+			t.Errorf("needs %v", got)
+		}
+		if _, open, _, err := h.Open(a); err != nil || len(open) != 0 {
+			t.Errorf("delegator still waits for %+v %v", open, err)
+		}
+	}
+	check()
+	h = h.restart()
+	if check(); h.Seq() != seq {
+		t.Fatal("a restart recorded something")
+	}
+}
+
+// Protects against a half-done removal: the agent and its work change together or not at all.
+func TestRemovalIsAtomic(t *testing.T) {
+	h := newHub(t)
+	a, b := h.add("a"), h.add("b")
+	h.allow(a, b, hub.CanAssign)
+	id := h.assign(a, b)
+	if _, err := h.store.DB().Exec(`CREATE TRIGGER full BEFORE INSERT ON events WHEN NEW.type = 'assignment.updated' BEGIN SELECT RAISE(ABORT, 'disk full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.RemoveAgent(b); err == nil {
+		t.Fatal("removed an agent without failing its work")
+	}
+	for range 2 {
+		if _, err := h.Agent(b); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := h.Assignment(a, id); err != nil || got.Status != "queued" || len(h.items(a)) != 0 {
+			t.Fatalf("%+v %v", got, err)
+		}
+		h = h.restart()
+	}
+}
+
+// Protects the final status: when finishing and removals race, one outcome and one item remain.
+func TestRemovalRacesWithCompletion(t *testing.T) {
+	h := newHub(t)
+	a := h.add("a")
+	outcomes := map[string]string{}
+	for i := range 8 {
+		b := h.add(fmt.Sprintf("b%d", i))
+		h.allow(a, b, hub.CanAssign)
+		id, before := h.assign(a, b), len(h.items(a))
+		var completed error
+		removed := make([]error, 2)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			<-start
+			_, completed = h.UpdateAssignment(b, hub.AssignmentUpdate{AssignmentID: id, Status: "completed"})
+		})
+		for n := range removed {
+			wg.Go(func() { <-start; removed[n] = h.RemoveAgent(b) })
+		}
+		close(start)
+		wg.Wait()
+
+		if (removed[0] == nil) == (removed[1] == nil) {
+			t.Fatalf("removals: %v", removed)
+		}
+		got, err := h.Assignment(a, id)
+		if err != nil || (got.Status != "completed" && got.Status != "failed") {
+			t.Fatalf("%+v %v", got, err)
+		}
+		if completed == nil && got.Status != "completed" {
+			t.Fatalf("a recorded completion became %s", got.Status)
+		}
+		if news := h.items(a)[before:]; len(news) != 1 || news[0].Content != "completed" && news[0].Assignment.Status != "failed" {
+			t.Fatalf("delegator reads %+v", news)
+		}
+		outcomes[id] = got.Status
+	}
+	t.Log(outcomes)
+	items := len(h.items(a))
+	h = h.restart()
+	for id, want := range outcomes {
+		if got, err := h.Assignment(a, id); err != nil || got.Status != want {
+			t.Fatalf("after a restart %s is %s, want %s (%v)", id, got.Status, want, err)
+		}
+	}
+	if len(h.items(a)) != items {
+		t.Fatal("a restart changed the inbox")
+	}
+}
+
 // Protects credentials: rotation ends the old token at once, across restarts.
 func TestTokensRotate(t *testing.T) {
 	h := newHub(t)

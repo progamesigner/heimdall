@@ -99,21 +99,14 @@ type WakeSecret struct {
 }
 
 // Append writes one event and returns it with its sequence number. also, when set, changes side
-// tables in the same transaction.
+// tables or adds events in the same transaction.
 func (s *Store) Append(ctx context.Context, typ, actor string, data any, also func(*sql.Tx) error) (Event, error) {
-	raw, err := json.Marshal(data)
-	if err != nil {
-		return Event{}, err
-	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Event{}, err
 	}
 	defer tx.Rollback()
-	at := time.Now().UTC().Truncate(time.Millisecond)
-	var seq int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO events (at_ms, type, actor, data) VALUES (?, ?, ?, ?) RETURNING seq`,
-		at.UnixMilli(), typ, actor, string(raw)).Scan(&seq)
+	e, err := AppendTx(ctx, tx, typ, actor, data)
 	if err != nil {
 		return Event{}, err
 	}
@@ -123,6 +116,22 @@ func (s *Store) Append(ctx context.Context, typ, actor string, data any, also fu
 		}
 	}
 	if err := tx.Commit(); err != nil {
+		return Event{}, err
+	}
+	return e, nil
+}
+
+// AppendTx writes one event in the caller's transaction.
+func AppendTx(ctx context.Context, tx *sql.Tx, typ, actor string, data any) (Event, error) {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return Event{}, err
+	}
+	at := time.Now().UTC().Truncate(time.Millisecond)
+	var seq int64
+	err = tx.QueryRowContext(ctx, `INSERT INTO events (at_ms, type, actor, data) VALUES (?, ?, ?, ?) RETURNING seq`,
+		at.UnixMilli(), typ, actor, string(raw)).Scan(&seq)
+	if err != nil {
 		return Event{}, err
 	}
 	return Event{Seq: seq, At: at, Type: typ, Actor: actor, Data: raw}, nil

@@ -30,6 +30,8 @@ Save the token when it appears. Set the client's HTTP header to `Authorization: 
 
 An agent keeps its generated ID for good. Its handle is unique among active agents, and you can change it with `./heimdall agent set @scout -handle atlas`. Display names may repeat. If you remove Scout with `./heimdall agent rm @scout` and add another, the new one starts with an empty inbox and none of the old assignments, approvals, contacts or connections. History stays in the log.
 
+Removing an agent also ends the work it had not finished. Each of those assignments becomes `failed`, and whoever gave it is told once in their inbox, or in `./heimdall state` if that was you. You can't reopen such an assignment. Give the work to another agent instead, and set the old one to `cancelled` if you want it off your list. Work that the removed agent had given to others stays open.
+
 ## Let agents reach each other
 
 An agent can always write to you as `@owner`. To reach another agent it needs your permission, in one direction and at one of two levels.
@@ -56,8 +58,8 @@ The assistant calls `inbox` without a cursor to read what it hasn't acknowledged
 | Who | What they can do |
 | --- | --- |
 | The agent doing the work | Set `received`, `running`, `waiting`, `completed`, `failed` or `cancelled`. `waiting` and `failed` need a note. |
-| The agent that gave the work | Ask to cancel. The status stays as it is, with `cancelRequested` set, until the other agent stops. |
-| You | Cancel, accept open work as `completed`, or reopen finished work with `./heimdall assignment T-1 queued -note "Try again"`. |
+| The agent that gave the work | Ask to cancel. The status stays as it is, with `cancelRequested` set, until the other agent stops. It never times out, so ask the owner to cancel if there is no answer. |
+| You | Cancel, accept open work as `completed`, or reopen finished work, while its agent still exists, with `./heimdall assignment T-1 queued -note "Try again"`. |
 
 Agents must send an `idempotencyKey` with an assignment and can use one on other writes. A retry with the same key and content returns the first ID. The same key with different content is refused.
 

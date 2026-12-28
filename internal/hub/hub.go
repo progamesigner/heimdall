@@ -133,8 +133,17 @@ func (h *Hub) record(actor string, prepare func(s *state) (string, *Data, error)
 	if err != nil || d == nil {
 		return nil, nil, err
 	}
-	raw, err := h.store.Append(context.Background(), typ, actor, d, func(tx *sql.Tx) error {
+	ctx := context.Background()
+	var more []Ev
+	raw, err := h.store.Append(ctx, typ, actor, d, func(tx *sql.Tx) error {
 		if typ == "agent.removed" {
+			for _, u := range s.abandoned(d.ID) {
+				e, err := store.AppendTx(ctx, tx, "assignment.updated", actor, u)
+				if err != nil {
+					return err
+				}
+				more = append(more, Ev{Seq: e.Seq, At: e.At, Type: e.Type, Actor: actor, D: u})
+			}
 			return store.Disconnect(tx, d.ID)
 		}
 		if d.wakeSecret != nil {
@@ -148,9 +157,11 @@ func (h *Hub) record(actor string, prepare func(s *state) (string, *Data, error)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	var notes []Note
-	for _, id := range s.apply(Ev{Seq: raw.Seq, At: raw.At, Type: typ, Actor: actor, D: *d}) {
-		box := s.inboxes[id]
-		notes = append(notes, Note{Recipient: id, Item: s.item(&box.entries[len(box.entries)-1], id)})
+	for _, e := range append([]Ev{{Seq: raw.Seq, At: raw.At, Type: typ, Actor: actor, D: *d}}, more...) {
+		for _, id := range s.apply(e) {
+			box := s.inboxes[id]
+			notes = append(notes, Note{Recipient: id, Item: s.item(&box.entries[len(box.entries)-1], id)})
+		}
 	}
 	close(h.changed)
 	h.changed = make(chan struct{})
@@ -350,6 +361,25 @@ func (s *state) assignmentFor(actor, id string) (*Assignment, error) {
 	return a, nil
 }
 
+func oldest(a, b Assignment) int { return a.CreatedAt.Compare(b.CreatedAt) }
+
+// abandoned returns the updates that fail an agent's unfinished work when it is removed.
+func (s *state) abandoned(id string) []Data {
+	var work []Assignment
+	for _, a := range s.open[id] {
+		if a.To == id {
+			work = append(work, *a)
+		}
+	}
+	slices.SortFunc(work, oldest)
+	note := "the agent doing this work was removed"
+	out := make([]Data, len(work))
+	for i, a := range work {
+		out[i] = Data{ID: a.ID, Status: "failed", Note: &note}
+	}
+	return out
+}
+
 // Open returns an agent's unfinished work, oldest first: given to it, and given by it.
 func (h *Hub) Open(actor string) (mine, delegated []Assignment, unacked int, err error) {
 	err = h.read(actor, func(s *state) error {
@@ -360,7 +390,6 @@ func (h *Hub) Open(actor string) (mine, delegated []Assignment, unacked int, err
 				delegated = append(delegated, *a)
 			}
 		}
-		oldest := func(a, b Assignment) int { return a.CreatedAt.Compare(b.CreatedAt) }
 		slices.SortFunc(mine, oldest)
 		slices.SortFunc(delegated, oldest)
 		unacked = s.unacked(actor)
@@ -528,7 +557,8 @@ func (h *Hub) RotateToken(address string) (string, error) {
 	return token, err
 }
 
-// RemoveAgent ends an agent with its connections and callbacks. Its history stays under its ID.
+// RemoveAgent ends an agent with its connections and callbacks, and fails the work it had not
+// finished. Its history stays under its ID.
 func (h *Hub) RemoveAgent(address string) error {
 	_, err := h.changeAgent(address, "agent.removed", func(_ *state, id string) (*Data, error) { return &Data{ID: id}, nil })
 	return err
@@ -804,6 +834,9 @@ func (h *Hub) UpdateAssignment(actor string, in AssignmentUpdate) (Assignment, e
 			case "queued":
 				if !closed {
 					return "", nil, fail("conflict", "assignment %s is still open", a.ID)
+				}
+				if !s.live(a.To) {
+					return "", nil, fail("conflict", "the agent that did %s was removed; assign the work to another", a.ID)
 				}
 				closed = false
 			case "completed":

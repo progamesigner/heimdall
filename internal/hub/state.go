@@ -371,8 +371,8 @@ func (s *state) apply(e Ev) []string {
 
 	var news []string
 	for _, id := range to {
-		if s.agents[id] == nil {
-			continue // the owner has needs instead of an inbox
+		if !s.live(id) {
+			continue // the owner has needs instead of an inbox, and a removed agent reads nothing
 		}
 		box := s.inboxes[id]
 		if box == nil {
