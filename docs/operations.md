@@ -26,6 +26,14 @@ For a temporary test with dummy data you can run `ssh -R 80:localhost:7841 nokey
 | `HEIMDALL_OWNER_TOKEN` | Overrides the `owner-token` file in the state directory for the daemon and CLI. `./heimdall owner-token` prints the effective secret. Keep it private. |
 | `HEIMDALL_LOG_LEVEL` | Defaults to `info`. Use `debug` to trace MCP methods and tool names during setup. |
 
+## Kubernetes
+
+- Run one replica with the `Recreate` strategy. A second process can't lock the data directory, and SQLite needs a single writer.
+- Mount a persistent volume at `/data`. The image runs as UID 65532, so set `fsGroup: 65532` if new volumes belong to root. The root filesystem can be read-only.
+- Set `HEIMDALL_OWNER_TOKEN` from a Secret and `HEIMDALL_PUBLIC_URL` to the HTTPS address that agents use.
+- Probe `GET /healthz` on port 7841. It answers as long as the process serves HTTP.
+- Route only port 7841 through an Ingress. Limit port 7842 to the Pods of the owner's tools with a NetworkPolicy.
+
 ## Back up and recover
 
 Heimdall keeps an append-only event log and supporting tables in SQLite. You can back up a running or stopped daemon. Use the same state directory as the daemon and choose a destination that doesn't exist.
