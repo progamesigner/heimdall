@@ -26,6 +26,7 @@ import (
 )
 
 type Config struct {
+	Version    string
 	DataDir    string
 	PublicAddr string // MCP and OAuth
 	OwnerAddr  string
@@ -105,7 +106,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	s := &Server{Hub: h, store: st, lock: lock, OwnerToken: cfg.OwnerToken}
 	s.Events = events.New(h, st.DB(), cfg.Log, events.Options{AllowInsecure: cfg.AllowInsecure, Backoff: cfg.EventsBackoff})
 	cfg.Wake.AllowInsecure = cfg.AllowInsecure
-	handler := &mcp.Handler{Hub: h, Events: s.Events, Log: cfg.Log}
+	handler := &mcp.Handler{Version: cfg.Version, Hub: h, Events: s.Events, Log: cfg.Log}
 	s.OAuth = oauth.New(h, st.DB(), cfg.Log, oauth.Config{Issuer: cfg.PublicURL, OwnerToken: cfg.OwnerToken, AllowInsecure: cfg.AllowInsecure})
 	handler.OAuth = s.OAuth
 

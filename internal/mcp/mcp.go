@@ -53,10 +53,11 @@ var tools = json.RawMessage(`[
 ]`)
 
 type Handler struct {
-	Hub    *hub.Hub
-	Events *events.Events
-	OAuth  *oauth.Server
-	Log    *slog.Logger
+	Version string
+	Hub     *hub.Hub
+	Events  *events.Events
+	OAuth   *oauth.Server
+	Log     *slog.Logger
 }
 
 // ServeHTTP handles POST /mcp (bearer: agent token or OAuth access token) and POST /mcp/{token}.
@@ -177,8 +178,12 @@ func (h *Handler) authenticate(r *http.Request) (hub.Agent, bool) {
 	return h.OAuth.Authenticate(r, token)
 }
 
-func serverInfo() map[string]any {
-	return map[string]any{"name": "heimdall", "title": "Heimdall", "version": "0.3.0"}
+func (h *Handler) serverInfo() map[string]any {
+	version := h.Version
+	if version == "" {
+		version = "dev"
+	}
+	return map[string]any{"name": "heimdall", "title": "Heimdall", "version": version}
 }
 
 func capabilities() map[string]any {
@@ -205,9 +210,9 @@ func (h *Handler) call(r *http.Request, me hub.Agent, req jsonrpc.Request) (any,
 	}
 	switch req.Method {
 	case "initialize":
-		return map[string]any{"protocolVersion": protocolVersion(params), "capabilities": capabilities(), "serverInfo": serverInfo(), "instructions": instructions}, nil
+		return map[string]any{"protocolVersion": protocolVersion(params), "capabilities": capabilities(), "serverInfo": h.serverInfo(), "instructions": instructions}, nil
 	case "server/discover":
-		return map[string]any{"resultType": "complete", "supportedVersions": ProtocolVersions, "capabilities": capabilities(), "serverInfo": serverInfo(), "instructions": instructions}, nil
+		return map[string]any{"resultType": "complete", "supportedVersions": ProtocolVersions, "capabilities": capabilities(), "serverInfo": h.serverInfo(), "instructions": instructions}, nil
 	case "ping":
 		return map[string]any{}, nil
 	case "tools/list":
