@@ -235,7 +235,7 @@ func TestHcAndCommandWakes(t *testing.T) {
 			return 0, ""
 		}
 	}))
-	addAgent(t, h, "codex", &hub.Wake{Type: "hc", Terminal: "raccoon-sleipnir/t42"})
+	addAgent(t, h, "codex", &hub.Wake{Type: "hc", Terminal: "example-host/t42"})
 	addAgent(t, h, "mail", &hub.Wake{Type: "command", Argv: []string{"msmtp", "me@example.com"}})
 	h.assign("codex", "Fix flaky test")
 	h.assign("mail", "Weekly summary")
@@ -243,7 +243,7 @@ func TestHcAndCommandWakes(t *testing.T) {
 	for _, c := range calls {
 		switch c.argv[0] {
 		case "hc":
-			if c.argv[1] != "send" || c.argv[2] != "raccoon-sleipnir/t42" || !strings.Contains(c.argv[3], "Fix flaky test") {
+			if c.argv[1] != "send" || c.argv[2] != "example-host/t42" || !strings.Contains(c.argv[3], "Fix flaky test") {
 				t.Fatal(c.argv)
 			}
 		case "msmtp":
