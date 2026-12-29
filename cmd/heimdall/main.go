@@ -23,7 +23,10 @@ import (
 	"github.com/progamesigner/heimdall/internal/store"
 )
 
+var version = "dev"
+
 const usage = `usage:
+  heimdall version
   heimdall serve [-public 127.0.0.1:7841] [-owner 127.0.0.1:7842] [-public-url https://heimdall.example.com]
   heimdall backup <file>
   heimdall restore <file>
@@ -80,6 +83,9 @@ func run(args []string) error {
 	}
 	cmd, rest := args[0], args[1:]
 	switch cmd {
+	case "version":
+		fmt.Println(version)
+		return nil
 	case "serve":
 		return serve(rest)
 	case "backup", "restore":
