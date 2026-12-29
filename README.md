@@ -49,6 +49,6 @@ Heimdall started as the daemon in Raven's Rest. Raven's Rest now runs as a Herdr
 
 ## License
 
-The source code and documentation for Heimdall are licensed under the [Apache License 2.0](LICENSE). Third-party materials retain their own licenses.
+The source code and documentation for Heimdall are licensed under the [Apache License 2.0](LICENSE). Third-party licenses are included in `/licenses` in container images and in the separate release license archive.
 
 Copyright (c) progamesigner
