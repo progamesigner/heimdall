@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -222,7 +223,7 @@ func (s *Server) Authenticate(r *http.Request, token string) (hub.Agent, bool) {
 
 func validRedirect(raw string) bool {
 	u, err := url.Parse(raw)
-	if err != nil || u.Fragment != "" || u.Host == "" {
+	if err != nil || strings.Contains(raw, "#") || !validURLHost(u) {
 		return false
 	}
 	switch u.Scheme {
@@ -235,6 +236,17 @@ func validRedirect(raw string) bool {
 }
 
 func isLoopback(host string) bool { return host == "localhost" || host == "127.0.0.1" || host == "::1" }
+
+func validURLHost(u *url.URL) bool {
+	if u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		_, err := strconv.ParseUint(port, 10, 16)
+		return err == nil
+	}
+	return true
+}
 
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	var in struct {
@@ -318,7 +330,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 
 func isMetadataURL(id string, insecure bool) bool {
 	u, err := url.Parse(id)
-	if err != nil || u.Host == "" || u.Path == "" || u.Path == "/" || u.Fragment != "" {
+	if err != nil || !validURLHost(u) || u.Path == "" || u.Path == "/" || strings.Contains(id, "#") {
 		return false
 	}
 	return u.Scheme == "https" || (insecure && u.Scheme == "http")
