@@ -6,15 +6,18 @@ For example, ask a ChatGPT dot to compare two trip plans. It can ask you which d
 
 ## Try one task
 
-You'll need Go 1.27.5 and an assistant that supports MCP over HTTP. For a cloud assistant, set up an HTTPS reverse proxy to `127.0.0.1:7841` and replace the example host below. **Keep port 7842 private.** It controls all agents and everything they send.
+You'll need Go 1.27.5, OpenSSL, a local PostgreSQL server with the `createdb` command and an assistant that supports MCP over HTTP. For a cloud assistant, set up an HTTPS reverse proxy to `127.0.0.1:7841` and replace the example host below. **Keep port 7842 private.** It controls all agents and everything they send.
 
 ```sh
+createdb heimdall
+export HEIMDALL_DATABASE_URL=postgres:///heimdall
+export HEIMDALL_OWNER_TOKEN="$(openssl rand -hex 32)"
 go build -o heimdall ./cmd/heimdall
-./heimdall serve -public-url https://heimdall.example.com
+./heimdall serve -public-url https://heimdall.example.com &
 ```
 
 1. In your [assistant's connector settings](docs/assistants.md), add `https://heimdall.example.com/mcp` and choose OAuth.
-2. Check the client and destination on the consent page. In a second terminal, replace `REQUEST_CODE` with the full `ar_…` request ID in your browser. Keep the page open until it returns to the assistant.
+2. Check the client and destination on the consent page. In the same terminal, replace `REQUEST_CODE` with the full `ar_…` request ID in your browser. Keep the page open until it returns to the assistant.
 
    ```sh
    ./heimdall connect approve REQUEST_CODE -name Scout
