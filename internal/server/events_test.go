@@ -152,6 +152,13 @@ func TestExpiredSubscriptionsAreNotDelivered(t *testing.T) {
 	if rx.count() != 1 {
 		t.Fatal("only the verification may arrive", rx.count())
 	}
+	if err := h.Events.Cleanup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM event_subs").Scan(&n); err != nil || n != 0 {
+		t.Fatal(n, err)
+	}
 }
 
 func TestGoneUnsubscribes(t *testing.T) {

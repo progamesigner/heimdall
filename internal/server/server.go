@@ -104,10 +104,19 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		defer close(s.done)
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
+		cleanup := time.NewTicker(time.Minute)
+		defer cleanup.Stop()
 		for {
 			select {
 			case <-polling.Done():
 				return
+			case <-cleanup.C:
+				if err := s.OAuth.Cleanup(polling); err != nil && polling.Err() == nil {
+					cfg.Log.Error("clean up OAuth credentials", "err", err)
+				}
+				if err := s.Events.Cleanup(polling); err != nil && polling.Err() == nil {
+					cfg.Log.Error("clean up subscriptions", "err", err)
+				}
 			case <-ticker.C:
 				if err := h.Sync(polling); err != nil && polling.Err() == nil {
 					cfg.Log.Error("sync hub", "err", err)

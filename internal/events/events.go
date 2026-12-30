@@ -358,3 +358,9 @@ func (ev *Events) post(ctx context.Context, s sub, webhookID string, payload any
 	}
 	return status, resp
 }
+
+// Cleanup removes expired webhook secrets and cascades to their queued deliveries.
+func (ev *Events) Cleanup(ctx context.Context) error {
+	_, err := ev.db.ExecContext(ctx, "DELETE FROM event_subs WHERE expires_ms <= $1", time.Now().UnixMilli())
+	return err
+}

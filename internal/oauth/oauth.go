@@ -281,7 +281,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	now := s.now()
-	if _, err := tx.ExecContext(r.Context(), `DELETE FROM oauth_clients WHERE created_ms <= $1 AND NOT EXISTS (SELECT 1 FROM oauth_grants WHERE client_id = oauth_clients.id)`, now.Add(-registrationTTL).UnixMilli()); err != nil {
+	if err := cleanupClients(r.Context(), tx, now); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
@@ -963,4 +963,31 @@ func (s *Server) Revoke(id string) bool {
 	}
 	n, _ := res.RowsAffected()
 	return n == 1
+}
+
+// Keep used refresh hashes while a replay could revoke a live token family.
+func (s *Server) Cleanup(ctx context.Context) error {
+	tx, err := store.Begin(ctx, s.db)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := s.now()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_tokens t WHERE expires_ms <= $1
+ AND (used_ms IS NULL OR NOT EXISTS (
+ SELECT FROM oauth_tokens live JOIN oauth_grants g ON g.id=live.grant_id
+ WHERE live.grant_id=t.grant_id AND live.expires_ms>$1 AND live.used_ms IS NULL AND g.revoked_ms IS NULL))`, now.UnixMilli()); err != nil {
+		return err
+	}
+	if err := cleanupClients(ctx, tx, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func cleanupClients(ctx context.Context, tx *sql.Tx, now time.Time) error {
+	_, err := tx.ExecContext(ctx, `DELETE FROM oauth_clients c WHERE created_ms <= $1
+ AND NOT EXISTS (SELECT FROM oauth_grants WHERE client_id=c.id AND revoked_ms IS NULL)
+ AND NOT EXISTS (SELECT FROM oauth_requests WHERE client_id=c.id AND status='pending' AND expires>=$2)`, now.Add(-registrationTTL).UnixMilli(), now)
+	return err
 }

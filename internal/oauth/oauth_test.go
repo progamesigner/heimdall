@@ -478,3 +478,36 @@ func TestApproveGeneratesNewIDForSameName(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
+
+func TestCleanupPreservesRefreshReplayEvidence(t *testing.T) {
+	s, _ := testServer(t)
+	now := time.Now()
+	s.nowFor = func() time.Time { return now }
+	f, tokens := issueTokens(t, s)
+	now = now.Add(time.Hour)
+	refresh := url.Values{"grant_type": {"refresh_token"}, "client_id": f["client_id"], "refresh_token": {tokens["refresh_token"]}}
+	if w := tokenRequest(s, refresh); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	now = now.Add(refreshTTL - time.Hour)
+	check := func(tokens, clients int) {
+		t.Helper()
+		if err := s.Cleanup(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var n, c int
+		if err := s.db.QueryRow("SELECT (SELECT count(*) FROM oauth_tokens),(SELECT count(*) FROM oauth_clients)").Scan(&n, &c); err != nil || n != tokens || c != clients {
+			t.Fatal(n, c, err)
+		}
+	}
+	check(2, 1)
+	if w := tokenRequest(s, refresh); w.Code != 400 {
+		t.Fatal(w.Body.String())
+	}
+	grants, err := s.Grants()
+	if err != nil || len(grants) != 1 || grants[0].Revoked == nil {
+		t.Fatal(grants, err)
+	}
+	now = now.Add(time.Hour)
+	check(0, 0)
+}
