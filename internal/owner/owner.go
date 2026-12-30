@@ -22,11 +22,12 @@ import (
 )
 
 type API struct {
-	Hub    *hub.Hub
-	Events *events.Events
-	OAuth  *oauth.Server
-	Token  string
-	Log    *slog.Logger
+	Hub      *hub.Hub
+	Stopping <-chan struct{}
+	Events   *events.Events
+	OAuth    *oauth.Server
+	Token    string
+	Log      *slog.Logger
 }
 
 // PublicWake is a wake config without its secrets.
@@ -100,7 +101,7 @@ func (a *API) Routes(mux *http.ServeMux) {
 				return
 			}
 			if err := a.Hub.Sync(r.Context()); err != nil {
-				writeJSON(w, 503, map[string]string{"error": "database unavailable"})
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "database unavailable"})
 				return
 			}
 			status, out, err := fn(r)
@@ -126,7 +127,7 @@ func (a *API) Routes(mux *http.ServeMux) {
 
 	route("GET /api/state", func(r *http.Request) (int, any, error) {
 		s, err := a.Snapshot()
-		return 200, s, err
+		return http.StatusOK, s, err
 	})
 	route("GET /api/wait", func(r *http.Request) (int, any, error) {
 		since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
@@ -138,6 +139,7 @@ func (a *API) Routes(mux *http.ServeMux) {
 		if a.Hub.Seq() <= since {
 			select {
 			case <-changed:
+			case <-a.Stopping:
 			case <-time.After(time.Duration(min(secs, 55)) * time.Second):
 				if err := a.Hub.Sync(r.Context()); err != nil {
 					return 0, nil, err
@@ -202,7 +204,7 @@ func (a *API) Routes(mux *http.ServeMux) {
 			return 0, nil, err
 		}
 		pending, err := a.OAuth.Pending()
-		return 200, map[string]any{"pending": pending, "grants": g}, err
+		return http.StatusOK, map[string]any{"pending": pending, "grants": g}, err
 	})
 	route("POST /api/connections/requests/{id}/approve", input(200, func(id string, in struct{ Agent, Name string }) (any, error) {
 		return ok, a.OAuth.Approve(id, in.Agent, in.Name)

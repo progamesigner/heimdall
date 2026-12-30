@@ -30,6 +30,7 @@ For a temporary test with dummy data you can run `ssh -R 80:localhost:7841 nokey
 
 - Multiple daemons can share one database. Another replica can take over unfinished notifications, so recipients may receive duplicates.
 - Set `HEIMDALL_DATABASE_URL` and `HEIMDALL_OWNER_TOKEN` from a Secret and `HEIMDALL_PUBLIC_URL` to the HTTPS address that agents use.
+- Set `terminationGracePeriodSeconds` to at least 40. Heimdall allows 35 seconds for shutdown, including up to 30 seconds for an in-flight delivery.
 - Probe `GET /healthz` on port 7841. It answers as long as the process serves HTTP.
 - Route only port 7841 through an Ingress. Limit port 7842 to the Pods of the owner's tools with a NetworkPolicy.
 

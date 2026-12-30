@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/progamesigner/heimdall/internal/events"
@@ -78,9 +79,6 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	pub.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 	s.OAuth.Routes(pub)
 
-	own := http.NewServeMux()
-	(&owner.API{Hub: h, Events: s.Events, OAuth: s.OAuth, Token: cfg.OwnerToken, Log: cfg.Log}).Routes(own)
-
 	pl, err := net.Listen("tcp", cfg.PublicAddr)
 	if err != nil {
 		_ = st.Close()
@@ -92,13 +90,15 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		_ = st.Close()
 		return nil, err
 	}
+	polling, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	own := http.NewServeMux()
+	(&owner.API{Hub: h, Events: s.Events, OAuth: s.OAuth, Token: cfg.OwnerToken, Log: cfg.Log, Stopping: polling.Done()}).Routes(own)
 	s.PublicURL, s.OwnerURL = "http://"+pl.Addr().String(), "http://"+ol.Addr().String()
 	s.public = &http.Server{Handler: pub, ReadHeaderTimeout: 10 * time.Second}
 	s.owner = &http.Server{Handler: own, ReadHeaderTimeout: 10 * time.Second}
 	s.Waker = wake.New(h, cfg.Log, cfg.Wake)
 	s.Events.Start()
-	polling, cancel := context.WithCancel(context.Background())
-	s.cancel = cancel
 	s.done = make(chan struct{})
 	go func() {
 		defer close(s.done)
@@ -129,12 +129,24 @@ func (s *Server) Close() error {
 	s.cancel()
 	s.Waker.StopClaiming()
 	s.Events.Stop()
-	done := make(chan struct{})
-	go func() { defer close(done); _ = s.public.Shutdown(context.Background()) }()
-	_ = s.owner.Shutdown(context.Background())
-	<-done
-	<-s.done
-	s.Waker.Stop()
-	s.Events.Wait()
-	return s.store.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		var wg sync.WaitGroup
+		var publicErr, ownerErr error
+		wg.Go(func() { publicErr = s.public.Shutdown(ctx) })
+		wg.Go(func() { ownerErr = s.owner.Shutdown(ctx) })
+		<-s.done
+		s.Waker.Stop()
+		s.Events.Wait()
+		wg.Wait()
+		done <- errors.Join(publicErr, ownerErr, s.store.Close())
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

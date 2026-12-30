@@ -3,6 +3,7 @@ package server_test
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
 	"testing"
 	"time"
@@ -174,5 +175,46 @@ func TestOwnerBodySizeLimit(t *testing.T) {
 				t.Fatal("oversized request created an agent")
 			}
 		})
+	}
+}
+
+func TestCloseReleasesOwnerWait(t *testing.T) {
+	h := start(t)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, h.OwnerURL+"/api/wait?since=0&timeout=55", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+h.OwnerToken)
+	sent := make(chan struct{})
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { close(sent) }}))
+	done := make(chan error, 1)
+	go func() {
+		res, err := http.DefaultClient.Do(req)
+		if err == nil {
+			defer res.Body.Close()
+			if res.StatusCode != http.StatusOK {
+				t.Errorf("wait: %d", res.StatusCode)
+			}
+		}
+		done <- err
+	}()
+	<-sent
+	select {
+	case err := <-done:
+		t.Fatalf("wait returned before shutdown: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- h.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown blocked on /api/wait")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
