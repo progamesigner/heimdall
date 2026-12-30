@@ -3,7 +3,6 @@ package owner
 import (
 	"io"
 	"log/slog"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -11,6 +10,7 @@ import (
 	"github.com/progamesigner/heimdall/internal/hub"
 	"github.com/progamesigner/heimdall/internal/oauth"
 	"github.com/progamesigner/heimdall/internal/store"
+	"github.com/progamesigner/heimdall/internal/testpg"
 )
 
 func TestPublicOldSnapshotDoesNotUseSameNameReplacement(t *testing.T) {
@@ -30,7 +30,7 @@ func TestPublicOldSnapshotDoesNotUseSameNameReplacement(t *testing.T) {
 	if _, err := h.Send(hub.Owner, hub.SendInput{To: []string{next.ID}, Content: "new private message"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.DB().Exec("INSERT INTO event_subs VALUES (?, ?, ?, ?, ?, ?)", "new-sub", next.ID, events.EventName, "https://example.com", "secret", time.Now().Add(time.Hour).UnixMilli()); err != nil {
+	if _, err := st.DB().Exec("INSERT INTO event_subs VALUES ($1, $2, $3, $4, $5, $6)", "new-sub", next.ID, events.EventName, "https://example.com", "secret", time.Now().Add(time.Hour).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	stale := api.public(old)
@@ -45,13 +45,13 @@ func TestPublicOldSnapshotDoesNotUseSameNameReplacement(t *testing.T) {
 
 func newAPI(t testing.TB) (*API, *store.Store) {
 	t.Helper()
-	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "state.db"))
+	st, err := store.Open(t.Context(), testpg.URL(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h, err := hub.New(t.Context(), st, log)
+	h, err := hub.New(t.Context(), st)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,13 +67,16 @@ func BenchmarkOwnerSnapshot(b *testing.B) {
 			b.Fatal(err)
 		}
 		if i == 0 {
-			if _, err := st.DB().Exec("INSERT INTO event_subs VALUES (?, ?, ?, ?, ?, ?)", "active", r.ID, events.EventName, "https://example.com", "secret", time.Now().Add(time.Hour).UnixMilli()); err != nil {
+			if _, err := st.DB().Exec("INSERT INTO event_subs VALUES ($1, $2, $3, $4, $5, $6)", "active", r.ID, events.EventName, "https://example.com", "secret", time.Now().Add(time.Hour).UnixMilli()); err != nil {
 				b.Fatal(err)
 			}
 		}
 	}
 	for b.Loop() {
-		s := api.Snapshot()
+		s, err := api.Snapshot()
+		if err != nil {
+			b.Fatal(err)
+		}
 		n := 0
 		for _, r := range s.Agents {
 			if r.Subscribed {
@@ -97,11 +100,14 @@ func TestSnapshotSubscriptionExpiry(t *testing.T) {
 		if name == "active" {
 			expiry = time.Now().Add(time.Hour)
 		}
-		if _, err := st.DB().Exec("INSERT INTO event_subs VALUES (?, ?, ?, ?, ?, ?)", name, r.ID, events.EventName, "https://example.com", "secret", expiry.UnixMilli()); err != nil {
+		if _, err := st.DB().Exec("INSERT INTO event_subs VALUES ($1, $2, $3, $4, $5, $6)", name, r.ID, events.EventName, "https://example.com", "secret", expiry.UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
 	}
-	s := api.Snapshot()
+	s, err := api.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(s.Agents) != 2 {
 		t.Fatal(s.Agents)
 	}

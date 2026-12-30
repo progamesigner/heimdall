@@ -11,7 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log/slog"
+
 	"net/url"
 	"reflect"
 	"regexp"
@@ -45,67 +45,85 @@ func IsCode(err error, code string) bool {
 	return errors.As(err, &e) && e.Code == code
 }
 
-// Note tells listeners that an item landed in an agent's inbox.
-type Note struct {
-	Recipient string
-	Item      Item
-}
-
 type Hub struct {
 	store *store.Store
-	log   *slog.Logger
+
 	// write is held from validation to fold, so commands see every earlier one.
 	write sync.Mutex
-	// mu guards state. It is never held during a disk write, so reads don't wait for commits.
-	mu        sync.RWMutex
-	state     *state
-	listeners []func(Note)
-	changed   chan struct{} // closed and replaced on every change
+	// Readers of the current projection can proceed during a commit.
+	mu       sync.RWMutex
+	state    *state
+	revision int64
+	changed  chan struct{} // closed and replaced on every change
 }
 
 // New replays the log into memory.
-func New(ctx context.Context, st *store.Store, log *slog.Logger) (*Hub, error) {
-	h := &Hub{store: st, log: log, state: newState(), changed: make(chan struct{})}
-	err := st.Replay(ctx, 0, func(raw store.Event) error {
-		e, err := decode(raw)
-		if err != nil {
-			return fmt.Errorf("event %d: %w", raw.Seq, err)
-		}
-		h.state.apply(e)
-		return nil
-	})
-	if err != nil {
+func New(ctx context.Context, st *store.Store) (*Hub, error) {
+	h := &Hub{store: st, state: newState(), changed: make(chan struct{})}
+	if err := h.Sync(ctx); err != nil {
 		return nil, err
-	}
-	secrets, err := st.WakeSecrets(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for id, ws := range secrets {
-		if a := h.state.agents[id]; a != nil {
-			a.Wake.fill(ws)
-		}
 	}
 	return h, nil
 }
 
-// On registers a listener, called after a change is visible and outside every lock.
-func (h *Hub) On(fn func(Note)) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.listeners = append(h.listeners, fn)
+func (h *Hub) DB() *sql.DB { return h.store.DB() }
+
+func (h *Hub) Sync(ctx context.Context) error {
+	h.write.Lock()
+	defer h.write.Unlock()
+	tx, err := h.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return h.catchUp(ctx, tx)
 }
 
-// Changed returns a channel closed at the next change. Poke closes it without an event.
+func (h *Hub) catchUp(ctx context.Context, tx *sql.Tx) error {
+	var revision int64
+	if err := tx.QueryRowContext(ctx, "SELECT revision FROM schema_version").Scan(&revision); err != nil {
+		return err
+	}
+	var events []Ev
+	err := store.Replay(ctx, tx, h.state.seq, func(raw store.Event) error {
+		e, err := decode(raw)
+		if err != nil {
+			return fmt.Errorf("event %d: %w", raw.Seq, err)
+		}
+		events = append(events, e)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(events) == 0 && revision == h.revision {
+		return nil
+	}
+	secrets, err := store.WakeSecrets(ctx, tx)
+	if err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, e := range events {
+		h.state.apply(e)
+	}
+	for id, a := range h.state.agents {
+		a.Wake.fill(secrets[id])
+	}
+	h.revision = revision
+	h.poke()
+	return nil
+}
+
+// Changed closes when the log or pending authorizations change.
 func (h *Hub) Changed() <-chan struct{} {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.changed
 }
 
-func (h *Hub) Poke() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+func (h *Hub) poke() {
 	close(h.changed)
 	h.changed = make(chan struct{})
 }
@@ -113,59 +131,72 @@ func (h *Hub) Poke() {
 // commit runs one command: prepare validates against current state and returns the event to
 // record, or nil for nothing to do. Agents removed since they authenticated are refused.
 func (h *Hub) commit(actor string, prepare func(s *state) (string, *Data, error)) error {
-	notes, listeners, err := h.record(actor, prepare)
-	for _, n := range notes {
-		for _, listen := range listeners {
-			listen(n)
-		}
-	}
-	return err
+	return h.transact(actor, func(s *state, _ *sql.Tx) (string, *Data, error) { return prepare(s) })
 }
 
-func (h *Hub) record(actor string, prepare func(s *state) (string, *Data, error)) ([]Note, []func(Note), error) {
+func (h *Hub) transact(actor string, prepare func(*state, *sql.Tx) (string, *Data, error)) error {
 	h.write.Lock()
 	defer h.write.Unlock()
-	s := h.state // only writers change it, so reading needs no second lock here
-	if actor != Owner && !s.live(actor) {
-		return nil, nil, noAgent(actor)
-	}
-	typ, d, err := prepare(s)
-	if err != nil || d == nil {
-		return nil, nil, err
-	}
 	ctx := context.Background()
-	var more []Ev
-	raw, err := h.store.Append(ctx, typ, actor, d, func(tx *sql.Tx) error {
-		if typ == "agent.removed" {
-			for _, u := range s.abandoned(d.ID) {
-				e, err := store.AppendTx(ctx, tx, u.Type, actor, u.D)
-				if err != nil {
-					return err
-				}
-				more = append(more, Ev{Seq: e.Seq, At: e.At, Type: e.Type, Actor: actor, D: u.D})
-			}
-			return store.Disconnect(tx, d.ID)
-		}
-		if d.wakeSecret != nil {
-			return store.SaveWakeSecret(tx, d.ID, *d.wakeSecret)
-		}
-		return nil
-	})
+	tx, err := store.Begin(ctx, h.DB())
 	if err != nil {
-		return nil, nil, err
+		return err
+	}
+	defer tx.Rollback()
+	if err := h.catchUp(ctx, tx); err != nil {
+		return err
+	}
+	s := h.state
+	if actor != Owner && !s.live(actor) {
+		return noAgent(actor)
+	}
+	typ, d, err := prepare(s, tx)
+	if err != nil {
+		return err
+	}
+	if d == nil {
+		return tx.Commit()
+	}
+	events := []Ev{{Type: typ, D: *d}}
+	removed := ""
+	if typ == "agent.removed" {
+		removed = d.ID
+		events = append(events, s.abandoned(removed)...)
+		if err := store.Disconnect(tx, removed); err != nil {
+			return err
+		}
+	}
+	if d.wakeSecret != nil {
+		if err := store.SaveWakeSecret(tx, d.ID, *d.wakeSecret); err != nil {
+			return err
+		}
+	}
+	for i, u := range events {
+		raw, err := store.AppendTx(ctx, tx, u.Type, actor, u.D)
+		if err != nil {
+			return err
+		}
+		u.Seq, u.At, u.Actor = raw.Seq, raw.At, actor
+		events[i] = u
+		for _, id := range s.recipients(u) {
+			if id == removed || !s.live(id) {
+				continue
+			}
+			if err := enqueue(tx, s.agents[id], u.Seq); err != nil {
+				return err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	var notes []Note
-	for _, e := range append([]Ev{{Seq: raw.Seq, At: raw.At, Type: typ, Actor: actor, D: *d}}, more...) {
-		for _, id := range s.apply(e) {
-			box := s.inboxes[id]
-			notes = append(notes, Note{Recipient: id, Item: s.item(&box.entries[len(box.entries)-1], id)})
-		}
+	for _, e := range events {
+		s.apply(e)
 	}
-	close(h.changed)
-	h.changed = make(chan struct{})
-	return notes, h.listeners, nil
+	h.poke()
+	return nil
 }
 
 func noAgent(id string) error { return fail("not_found", "no agent %s", id) }
@@ -271,14 +302,21 @@ func (h *Hub) Agents() []Agent {
 	return out
 }
 
-// WhileLive runs a side-table write that must not outlive the agent; fn must not call the hub.
-func (h *Hub) WhileLive(id string, fn func() error) error {
-	h.write.Lock()
-	defer h.write.Unlock()
-	if !h.state.live(id) {
-		return noAgent(id)
+func (h *Hub) WhileLive(id string, fn func(*sql.Tx) error) error {
+	return h.transact(id, func(_ *state, tx *sql.Tx) (string, *Data, error) { return "", nil, fn(tx) })
+}
+
+func enqueue(tx *sql.Tx, a *Agent, seq int64) error {
+	if a.Wake.Type != "none" && a.Wake.Type != "mcp_events" {
+		if _, err := tx.Exec(`INSERT INTO wakes(agent,seq) VALUES ($1,$2)
+ ON CONFLICT(agent) DO UPDATE SET seq=excluded.seq, attempt=0,
+ queued=CASE WHEN wakes.lease IS NULL THEN wakes.queued ELSE excluded.queued END`, a.ID, seq); err != nil {
+			return err
+		}
 	}
-	return fn()
+	_, err := tx.Exec(`INSERT INTO deliveries(sub,seq)
+ SELECT id,$2 FROM event_subs WHERE agent=$1 AND name='inbox.message' AND expires_ms>$3`, a.ID, seq, time.Now().UnixMilli())
+	return err
 }
 
 // read runs fn on a consistent view, for an actor that is still active.
@@ -509,34 +547,55 @@ func (in AgentInput) data(s *state, id string) (*Data, error) {
 // AddAgent returns the agent and its token, which is shown only this once.
 func (h *Hub) AddAgent(in AgentInput) (Agent, string, error) {
 	token, id := newToken(), uuid.NewString()
-	err := h.commit(Owner, func(s *state) (string, *Data, error) {
-		if in.Name == nil {
-			return "", nil, fail("invalid", "name is required")
-		}
-		if in.Wake == nil {
-			in.Wake = &Wake{Type: "none"}
-		}
-		if in.Kind == "" {
-			in.Kind = "generic"
-		}
-		if err := checkText(in.Kind, "kind", 40, true); err != nil {
-			return "", nil, err
-		}
-		d, err := in.data(s, id)
-		if err != nil {
-			return "", nil, err
-		}
-		d.Kind, d.TokenHash = in.Kind, hash(token)
-		if d.Handle == "" {
-			d.Handle = s.freeHandle(d.Name)
-		}
-		return "agent.added", d, nil
-	})
+	err := h.commit(Owner, func(s *state) (string, *Data, error) { return in.add(s, id, token) })
 	if err != nil {
 		return Agent{}, "", err
 	}
 	a, err := h.Agent(id)
 	return a, token, err
+}
+
+// Grant commits a new identity and its authorization together.
+func (h *Hub) Grant(address, name string, fn func(*sql.Tx, string) error) error {
+	return h.transact(Owner, func(s *state, tx *sql.Tx) (string, *Data, error) {
+		if address != "" {
+			id, ok := s.resolve(address)
+			if !ok || id == Owner {
+				return "", nil, noAgent(address)
+			}
+			return "", nil, fn(tx, id)
+		}
+		id := uuid.NewString()
+		typ, d, err := (AgentInput{Name: &name, Kind: "oauth"}).add(s, id, newToken())
+		if err != nil {
+			return "", nil, err
+		}
+		return typ, d, fn(tx, id)
+	})
+}
+
+func (in AgentInput) add(s *state, id, token string) (string, *Data, error) {
+	if in.Name == nil {
+		return "", nil, fail("invalid", "name is required")
+	}
+	if in.Wake == nil {
+		in.Wake = &Wake{Type: "none"}
+	}
+	if in.Kind == "" {
+		in.Kind = "generic"
+	}
+	if err := checkText(in.Kind, "kind", 40, true); err != nil {
+		return "", nil, err
+	}
+	d, err := in.data(s, id)
+	if err != nil {
+		return "", nil, err
+	}
+	d.Kind, d.TokenHash = in.Kind, hash(token)
+	if d.Handle == "" {
+		d.Handle = s.freeHandle(d.Name)
+	}
+	return "agent.added", d, nil
 }
 
 // changeAgent records one owner change to the agent at an address and returns the result.
@@ -957,17 +1016,21 @@ func (h *Hub) DecideApproval(id, decision string, now time.Time) (Approval, erro
 }
 
 // RecordWake logs a wake attempt so the owner can see whether agents are reachable.
-func (h *Hub) RecordWake(id, adapter string, ok bool, detail string) {
+func (h *Hub) RecordWake(id, adapter string, ok bool, detail string, finish func(*sql.Tx) error) error {
 	if len(detail) > 300 {
 		detail = strings.ToValidUTF8(detail[:300], "")
 	}
-	err := h.commit(Owner, func(s *state) (string, *Data, error) {
+	return h.transact(Owner, func(s *state, tx *sql.Tx) (string, *Data, error) {
 		if !s.live(id) {
-			return "", nil, noAgent(id)
+			return "", nil, nil
+		}
+		if finish != nil {
+			if err := finish(tx); errors.Is(err, sql.ErrNoRows) {
+				return "", nil, nil
+			} else if err != nil {
+				return "", nil, err
+			}
 		}
 		return "wake.attempted", &Data{Agent: id, Adapter: adapter, OK: ok, Detail: detail}, nil
 	})
-	if err != nil && !IsCode(err, "not_found") {
-		h.log.Error("record wake", "err", err)
-	}
 }

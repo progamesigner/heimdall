@@ -8,31 +8,34 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strconv"
 	"sync/atomic"
 	"testing"
 
 	"github.com/progamesigner/heimdall/internal/hub"
 	"github.com/progamesigner/heimdall/internal/store"
+	"github.com/progamesigner/heimdall/internal/testpg"
 )
 
 func newEvents(t *testing.T) *Events {
 	t.Helper()
-	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "heimdall.db"))
+	st, err := store.Open(context.Background(), testpg.URL(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h, err := hub.New(context.Background(), st, log)
+	h, err := hub.New(context.Background(), st)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := h.AddAgent(hub.AgentInput{Name: ptr("Dots")}); err != nil {
 		t.Fatal(err)
 	}
-	return New(h, st.DB(), log, Options{AllowInsecure: true})
+	ev := New(h, st.DB(), log, Options{AllowInsecure: true})
+	ev.Start()
+	t.Cleanup(func() { ev.Stop(); ev.Wait() })
+	return ev
 }
 
 func TestSubscribeRefusesRemovedAgentAfterVerification(t *testing.T) {
@@ -85,7 +88,7 @@ func TestSubscribeRefusesRemovedAgentAfterVerification(t *testing.T) {
 			}
 			for _, table := range []string{"event_subs", "verified_callbacks"} {
 				var n int
-				if err := ev.db.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE agent = ?", dots).Scan(&n); err != nil {
+				if err := ev.db.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE agent = $1", dots).Scan(&n); err != nil {
 					t.Fatal(err)
 				}
 				if n != 0 {
@@ -172,10 +175,6 @@ func TestSubscribeKeepsLiveAgentAfterVerification(t *testing.T) {
 func TestPollDoesNotSkipConcurrentMessages(t *testing.T) {
 	ev := newEvents(t)
 	dots := ev.hub.Agents()[0].ID
-	// Exercise concurrent polling without syncing the WAL to disk after every message.
-	if _, err := ev.db.Exec("PRAGMA synchronous=NORMAL"); err != nil {
-		t.Fatal(err)
-	}
 	const messages = 2000
 	done := make(chan error, 1)
 	go func() {
@@ -277,7 +276,9 @@ func TestOldDeliveryCannotChangeSameNameReplacement(t *testing.T) {
 	if err != nil || current.LastWake != nil || !ev.Subscribed(next.ID) {
 		t.Fatalf("stale completion affected replacement: %+v %v", current, err)
 	}
-	ev.onNote(hub.Note{Recipient: old.ID, Item: hub.Item{}})
+	if _, err := ev.hub.Send(hub.Owner, hub.SendInput{To: []string{old.ID}, Content: "late"}); err == nil {
+		t.Fatal("accepted a message for the old agent")
+	}
 	ev.Settle()
 	if !ev.Subscribed(next.ID) {
 		t.Fatal("old deferred note changed replacement subscription")

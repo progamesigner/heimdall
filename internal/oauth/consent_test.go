@@ -53,7 +53,10 @@ func (f *consentFlow) authorize(t *testing.T) *httptest.ResponseRecorder {
 
 func onlyPending(t *testing.T, s *Server) Request {
 	t.Helper()
-	p := s.Pending()
+	p, err := s.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(p) != 1 {
 		t.Fatalf("want one pending request, got %d", len(p))
 	}
@@ -100,7 +103,7 @@ func TestOwnerTokenFormStaysAvailable(t *testing.T) {
 	if page.Code != 200 || strings.Contains(body, `http-equiv="refresh"`) || !strings.Contains(body, `name="owner_token"`) {
 		t.Fatalf("form: %d %s", page.Code, body)
 	}
-	csrf := f.s.reqs[req.ID].csrf
+	csrf := req.csrf
 	form := url.Values{"request": {req.ID}, "csrf": {csrf}, "owner_token": {"owner"}, "agent": {""}, "name": {"app"}, "action": {"approve"}}
 	r := httptest.NewRequest("POST", "https://hub.example/oauth/authorize", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -157,7 +160,7 @@ func TestWaitShowsExactCommandAndAllowsDecliningWithoutToken(t *testing.T) {
 	f := newConsentFlow(t)
 	wait := f.get(f.authorize(t).Header().Get("Location"))
 	req := onlyPending(t, f.s)
-	csrf := f.s.reqs[req.ID].csrf
+	csrf := req.csrf
 	for _, want := range []string{"heimdall connect approve " + req.ID, req.Code, "app.example",
 		`name="csrf" value="` + csrf + `"`, `name="action" value="deny"`} {
 		if !strings.Contains(wait.Body.String(), want) {
@@ -178,7 +181,7 @@ func TestRetryKeepsIdentityButClearsToken(t *testing.T) {
 	f := newConsentFlow(t)
 	f.authorize(t)
 	req := onlyPending(t, f.s)
-	form := url.Values{"request": {req.ID}, "csrf": {f.s.reqs[req.ID].csrf}, "action": {"approve"},
+	form := url.Values{"request": {req.ID}, "csrf": {req.csrf}, "action": {"approve"},
 		"agent": {""}, "name": {"Work & notes"}, "owner_token": {"wrong-token"}}
 	r := httptest.NewRequest("POST", "/oauth/authorize", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -202,7 +205,7 @@ func TestConsentPageNamesNoAgents(t *testing.T) {
 	loc := f.authorize(t).Header().Get("Location")
 	req := onlyPending(t, f.s)
 	post := func(token, agent string) *httptest.ResponseRecorder {
-		form := url.Values{"request": {req.ID}, "csrf": {f.s.reqs[req.ID].csrf}, "action": {"approve"}, "agent": {agent}, "name": {"app"}, "owner_token": {token}}
+		form := url.Values{"request": {req.ID}, "csrf": {req.csrf}, "action": {"approve"}, "agent": {agent}, "name": {"app"}, "owner_token": {token}}
 		r := httptest.NewRequest("POST", "https://hub.example/oauth/authorize", strings.NewReader(form.Encode()))
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		w := httptest.NewRecorder()
@@ -230,5 +233,29 @@ func TestConsentPageNamesNoAgents(t *testing.T) {
 	}
 	if grants, err := f.s.Grants(); err != nil || len(grants) != 1 || grants[0].Agent != secret.ID {
 		t.Fatalf("grants %+v %v", grants, err)
+	}
+}
+
+func TestRedirectDoesNotRenewExpiredCode(t *testing.T) {
+	f := newConsentFlow(t)
+	now := time.Now()
+	f.s.nowFor = func() time.Time { return now }
+	loc := f.authorize(t).Header().Get("Location")
+	req := onlyPending(t, f.s)
+	if err := f.s.Approve(req.ID, "", "app"); err != nil {
+		t.Fatal(err)
+	}
+	target := f.get(loc).Header().Get("Location")
+	now = now.Add(codeTTL + time.Second)
+	if f.get(loc).Header().Get("Location") != target {
+		t.Fatal("redirect changed")
+	}
+	u, err := url.Parse(target)
+	if err != nil || u.Query().Get("code") == "" {
+		t.Fatal("missing code")
+	}
+	tok := tokenRequest(f.s, url.Values{"grant_type": {"authorization_code"}, "client_id": {f.clientID}, "code": {u.Query().Get("code")}, "code_verifier": {f.verifier}})
+	if tok.Code != 400 {
+		t.Fatal("redirect renewed expired code")
 	}
 }

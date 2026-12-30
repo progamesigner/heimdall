@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"maps"
 	"net/http/httptest"
-	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -16,6 +15,7 @@ import (
 	"github.com/progamesigner/heimdall/internal/hub"
 	"github.com/progamesigner/heimdall/internal/jsonrpc"
 	"github.com/progamesigner/heimdall/internal/store"
+	"github.com/progamesigner/heimdall/internal/testpg"
 )
 
 func toolNames(t *testing.T) (names []string) {
@@ -45,13 +45,13 @@ func TestNineTools(t *testing.T) {
 // Protects against a race: an agent removed after authentication can finish no call, and
 // nothing it sends touches the agent that took its name.
 func TestRemovedAgentCannotFinishACall(t *testing.T) {
-	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "heimdall.db"))
+	st, err := store.Open(t.Context(), testpg.URL(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h, err := hub.New(t.Context(), st, log)
+	h, err := hub.New(t.Context(), st)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,13 +79,12 @@ func TestRemovedAgentCannotFinishACall(t *testing.T) {
 		"to": []string{"@owner"}, "content": "x", "action": "x"}
 	const url = "http://callback.example/events"
 	secret := "whsec_" + base64.StdEncoding.EncodeToString(make([]byte, 32))
-	for _, stmt := range []string{
-		`INSERT INTO verified_callbacks (agent, url, at_ms) VALUES (?1, ?2, ?4)`,
-		`INSERT INTO event_subs (id, agent, name, url, secret, expires_ms) VALUES ('sub', ?1, 'inbox.message', ?2, ?3, ?4)`,
-	} {
-		if _, err := st.DB().Exec(stmt, next.ID, url, secret, time.Now().Add(time.Hour).UnixMilli()); err != nil {
-			t.Fatal(err)
-		}
+	expires := time.Now().Add(time.Hour).UnixMilli()
+	if _, err := st.DB().Exec("INSERT INTO verified_callbacks VALUES ($1,$2,$3)", next.ID, url, expires); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec("INSERT INTO event_subs VALUES ('sub',$1,'inbox.message',$2,$3,$4)", next.ID, url, secret, expires); err != nil {
+		t.Fatal(err)
 	}
 	subscription := map[string]any{"name": events.EventName, "cursor": "0", "delivery": map[string]any{"mode": "webhook", "url": url, "secret": secret}}
 	seq := h.Seq()

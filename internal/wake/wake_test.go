@@ -7,13 +7,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/progamesigner/heimdall/internal/hub"
 	"github.com/progamesigner/heimdall/internal/store"
+	"github.com/progamesigner/heimdall/internal/testpg"
 )
 
 func TestRestartRestoresPendingWake(t *testing.T) {
@@ -37,14 +37,14 @@ func TestRestartRestoresPendingWake(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			path := filepath.Join(t.TempDir(), "heimdall.db")
+			dsn := testpg.URL(t)
 			log := slog.New(slog.NewTextHandler(io.Discard, nil))
-			st, err := store.Open(ctx, path)
+			st, err := store.Open(ctx, dsn)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = st.Close() })
-			h, err := hub.New(ctx, st, log)
+			h, err := hub.New(ctx, st)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -70,17 +70,17 @@ func TestRestartRestoresPendingWake(t *testing.T) {
 				}
 			}
 			if tc.previous {
-				h.RecordWake(agent.ID, tc.wakeType, !tc.failed, "previous attempt")
+				h.RecordWake(agent.ID, tc.wakeType, !tc.failed, "previous attempt", nil)
 			}
 			w.Stop()
 			if err := st.Close(); err != nil {
 				t.Fatal(err)
 			}
-			st, err = store.Open(ctx, path)
+			st, err = store.Open(ctx, dsn)
 			if err != nil {
 				t.Fatal(err)
 			}
-			h, err = hub.New(ctx, st, log)
+			h, err = hub.New(ctx, st)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -119,13 +119,13 @@ func TestRestartRestoresPendingWake(t *testing.T) {
 
 func newWaker(t *testing.T, opts ...Options) *Waker {
 	t.Helper()
-	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "heimdall.db"))
+	st, err := store.Open(context.Background(), testpg.URL(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h, err := hub.New(context.Background(), st, log)
+	h, err := hub.New(context.Background(), st)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +246,16 @@ func TestWakeReplacementDuringDelivery(t *testing.T) {
 	}
 	go func() {
 		defer close(done)
-		w.fire(r.ID)
+		var seq int64
+		var lease time.Time
+		if err := w.hub.DB().QueryRow("UPDATE wakes SET lease=now()+interval '1 minute' WHERE agent=$1 RETURNING seq,lease", r.ID).Scan(&seq, &lease); err != nil {
+			t.Error(err)
+			close(entered)
+			return
+		}
+		if err := w.fire(r.ID, seq, lease, 0); err != nil {
+			t.Error(err)
+		}
 	}()
 	<-entered
 	func() {
@@ -305,9 +314,7 @@ func TestSameNameAgentDoesNotInheritTimerOrSpacing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w.mu.Lock()
-	w.last[old.ID] = time.Now().Add(time.Hour)
-	w.mu.Unlock()
+	w.hub.RecordWake(old.ID, "command", true, "previous wake", nil)
 	if _, err := w.hub.Send(hub.Owner, hub.SendInput{To: []string{old.ID}, Content: "old"}); err != nil {
 		t.Fatal(err)
 	}
@@ -329,12 +336,8 @@ func TestSameNameAgentDoesNotInheritTimerOrSpacing(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("new agent blocked by old spacing or timer")
 	}
-	w.fire(old.ID)
-	w.mu.Lock()
-	oldTimer := w.timers[old.ID] != nil
-	w.mu.Unlock()
-	if !oldTimer {
-		t.Fatal("test did not retain the old pending timer")
+	if err := w.fire(old.ID, 0, time.Time{}, 0); err != nil {
+		t.Fatal(err)
 	}
 	select {
 	case argv := <-calls:

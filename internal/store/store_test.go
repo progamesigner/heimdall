@@ -4,21 +4,23 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/progamesigner/heimdall/internal/testpg"
 )
 
 // Protects data this build cannot read: a database with another schema is refused, unchanged.
 func TestOpenRefusesAnotherSchema(t *testing.T) {
 	for name, setup := range map[string]string{
 		"unversioned":   `CREATE TABLE events (seq INTEGER PRIMARY KEY)`,
-		"other version": `CREATE TABLE events (seq INTEGER PRIMARY KEY); PRAGMA user_version = 99`,
+		"other version": `CREATE TABLE schema_version(version integer); INSERT INTO schema_version VALUES(99)`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "heimdall.db")
-			db, err := sql.Open("sqlite", path)
+			dsn := testpg.URL(t)
+			db, err := sql.Open("pgx", dsn)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -26,15 +28,12 @@ func TestOpenRefusesAnotherSchema(t *testing.T) {
 			if _, err := db.Exec(setup); err != nil {
 				t.Fatal(err)
 			}
-			if st, err := Open(t.Context(), path); err == nil {
+			if st, err := Open(t.Context(), dsn); err == nil {
 				_ = st.Close()
 				t.Fatal("opened a database with another schema")
 			}
-			if err := Backup(t.Context(), path, path+".bak"); err == nil {
-				t.Fatal("backed up a database that cannot be restored")
-			}
 			var tables int
-			if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table'`).Scan(&tables); err != nil || tables != 1 {
+			if err := db.QueryRow(`SELECT COUNT(*) FROM pg_tables WHERE schemaname=current_schema()`).Scan(&tables); err != nil || tables != 1 {
 				t.Fatalf("refused database changed: %d tables, %v", tables, err)
 			}
 		})
@@ -42,11 +41,12 @@ func TestOpenRefusesAnotherSchema(t *testing.T) {
 }
 
 func TestReplayStopsOnVisitorErrorAndReleasesConnection(t *testing.T) {
-	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "replay.db"))
+	s, err := Open(t.Context(), testpg.URL(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	s.DB().SetMaxOpenConns(1)
 	for i := range 3 {
 		if _, err := s.Append(t.Context(), "test", "owner", i, nil); err != nil {
 			t.Fatal(err)
@@ -68,4 +68,23 @@ func TestReplayStopsOnVisitorErrorAndReleasesConnection(t *testing.T) {
 	if err != nil || len(events) != 2 || events[1].Seq != 3 {
 		t.Fatalf("read after stop: %v %v", events, err)
 	}
+}
+
+func TestConcurrentSchemaCreation(t *testing.T) {
+	dsn := testpg.URL(t)
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			st, err := Open(t.Context(), dsn)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer st.Close()
+			if _, err := st.Since(t.Context(), 0); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
 }

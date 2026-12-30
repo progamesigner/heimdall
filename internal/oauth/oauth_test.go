@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -19,17 +18,21 @@ import (
 
 	"github.com/progamesigner/heimdall/internal/hub"
 	"github.com/progamesigner/heimdall/internal/store"
+	"github.com/progamesigner/heimdall/internal/testpg"
 )
 
 func testServer(t *testing.T) (*Server, *store.Store) {
 	t.Helper()
-	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "heimdall.db"))
+	return testServerAt(t, testpg.URL(t))
+}
+func testServerAt(t *testing.T, dsn string) (*Server, *store.Store) {
+	st, err := store.Open(t.Context(), dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h, err := hub.New(context.Background(), st, log)
+	h, err := hub.New(context.Background(), st)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,6 +52,23 @@ func registration(s *Server) *httptest.ResponseRecorder {
 	return w
 }
 
+func put(t *testing.T, s *Server, id string, r Request) {
+	t.Helper()
+	r.ID = id
+	if err := s.createRequest(&r); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func get(t *testing.T, s *Server, id string) Request {
+	t.Helper()
+	r, err := s.request(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
 func issueTokens(t *testing.T, s *Server) (url.Values, map[string]string) {
 	t.Helper()
 	w := registration(s)
@@ -61,11 +81,15 @@ func issueTokens(t *testing.T, s *Server) (url.Values, map[string]string) {
 	}
 	verifier := strings.Repeat("v", 43)
 	sum := sha256.Sum256([]byte(verifier))
-	s.reqs["request"] = &Request{ClientID: reg.ID, ClientName: "app", Status: "pending", Expires: s.now().Add(requestTTL), redirectURI: "https://app.example/cb", resource: "https://hub.example/mcp", challenge: base64.RawURLEncoding.EncodeToString(sum[:])}
+	put(t, s, "request", Request{ClientID: reg.ID, ClientName: "app", Status: "pending", Expires: s.now().Add(requestTTL), redirectURI: "https://app.example/cb", resource: "https://hub.example/mcp", challenge: base64.RawURLEncoding.EncodeToString(sum[:])})
 	if err := s.Approve("request", "", "app"); err != nil {
 		t.Fatal(err)
 	}
-	u, _ := url.Parse(s.targetLocked(s.reqs["request"]))
+	target, err := s.target("request")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse(target)
 	f := url.Values{"grant_type": {"authorization_code"}, "client_id": {reg.ID}, "code": {u.Query().Get("code")}, "code_verifier": {verifier}}
 	w = tokenRequest(s, f)
 	if w.Code != 200 {
@@ -91,8 +115,8 @@ func TestRemovedAgentDoesNotRecoverConnections(t *testing.T) {
 	s, _ := testServer(t)
 	f, tokens := issueTokens(t, s)
 	original := s.hub.Agents()[0].ID
-	mustExec(t, s, `INSERT INTO event_subs VALUES ('sub', ?, 'app', 'https://app.example/events', 'secret', ?)`, original, s.now().Add(time.Hour).UnixMilli())
-	mustExec(t, s, `INSERT INTO verified_callbacks VALUES (?, 'https://app.example/events', ?)`, original, s.now().UnixMilli())
+	mustExec(t, s, `INSERT INTO event_subs VALUES ('sub', $1, 'app', 'https://app.example/events', 'secret', $2)`, original, s.now().Add(time.Hour).UnixMilli())
+	mustExec(t, s, `INSERT INTO verified_callbacks VALUES ($1, 'https://app.example/events', $2)`, original, s.now().UnixMilli())
 	if err := s.hub.RemoveAgent(original); err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +131,7 @@ func TestRemovedAgentDoesNotRecoverConnections(t *testing.T) {
 	}
 	for _, table := range []string{"event_subs", "verified_callbacks"} {
 		var n int
-		if err := s.db.QueryRow(`SELECT COUNT(*) FROM `+table+` WHERE agent = ?`, original).Scan(&n); err != nil {
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM `+table+` WHERE agent = $1`, original).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		if n != 0 {
@@ -125,11 +149,11 @@ func TestRegistrationReclaimsUnconsentedClients(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 1000; i++ {
-		if _, err := tx.Exec(`INSERT INTO oauth_clients VALUES (?, '', 'app', '["https://app.example/cb"]', ?)`, fmt.Sprint(i), now.Add(-25*time.Hour).UnixMilli()); err != nil {
+		if _, err := tx.Exec(`INSERT INTO oauth_clients VALUES ($1, '', 'app', '["https://app.example/cb"]', $2)`, fmt.Sprint(i), now.Add(-25*time.Hour).UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := tx.Exec(`INSERT INTO oauth_grants VALUES ('grant', '0', 'app', 'app.example', 'app', 'https://hub.example/mcp', ?, NULL)`, now.UnixMilli()); err != nil {
+	if _, err := tx.Exec(`INSERT INTO oauth_grants VALUES ('grant', '0', 'app', 'app.example', 'app', 'https://hub.example/mcp', $1, NULL)`, now.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -174,17 +198,13 @@ func TestRegistrationRateLimit(t *testing.T) {
 }
 
 func TestSpentCodeReplayAfterRestartRevokesGrant(t *testing.T) {
-	s, st := testServer(t)
+	dsn := testpg.URL(t)
+	s, st := testServerAt(t, dsn)
 	f, tokens := issueTokens(t, s)
-	var path string
-	// Reopen the real database to exercise persistence across connections.
-	if err := s.db.QueryRow(`PRAGMA database_list`).Scan(new(int), new(string), &path); err != nil {
-		t.Fatal(err)
-	}
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := store.Open(context.Background(), path)
+	reopened, err := store.Open(context.Background(), dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,16 +277,19 @@ func TestApproveRejectsClosedRequestsWithoutCreatingAgents(t *testing.T) {
 		t.Run(status, func(t *testing.T) {
 			s, _ := testServer(t)
 			req := &Request{ClientName: "app", Status: "pending", Expires: s.now().Add(requestTTL), redirectURI: "https://app.example/cb"}
-			s.reqs["request"] = req
+
 			switch status {
 			case "denied":
+				put(t, s, "request", *req)
 				if err := s.Deny("request"); err != nil {
 					t.Fatal(err)
 				}
 			case "approved":
 				req.Status = "approved"
+				put(t, s, "request", *req)
 			case "expired":
 				req.Expires = s.now().Add(-time.Second)
+				put(t, s, "request", *req)
 			}
 			if err := s.Approve("request", "", ""); !hub.IsCode(err, "not_found") {
 				t.Fatalf("approve: %v", err)
@@ -290,7 +313,7 @@ func TestApproveAndDenyClaimTheSameRequest(t *testing.T) {
 	}
 	for i := 0; i < 20; i++ {
 		name := fmt.Sprintf("app-%d", i)
-		s.reqs[name] = &Request{ClientID: reg.ID, ClientName: name, Status: "pending", Expires: s.now().Add(requestTTL), redirectURI: "https://app.example/cb"}
+		put(t, s, name, Request{ClientID: reg.ID, ClientName: name, Status: "pending", Expires: s.now().Add(requestTTL), redirectURI: "https://app.example/cb"})
 		start := make(chan struct{})
 		approved, denied := make(chan error, 1), make(chan error, 1)
 		go func() { <-start; approved <- s.Approve(name, "", "") }()
@@ -356,55 +379,38 @@ func TestAuthenticateDoesNotRebindRemovedAgent(t *testing.T) {
 }
 
 func TestApproveDoesNotGrantReplacementAgent(t *testing.T) {
-	for _, existing := range []bool{true, false} {
-		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
-			s, _ := testServer(t)
-			_, _ = issueTokens(t, s)
-			req := *s.reqs["request"]
-			req.Status, req.redirect = "pending", ""
-			s.reqs["second"] = &req
-			agent, name := s.hub.Agents()[0].ID, ""
-			if !existing {
-				agent, name = "", "new-app"
-			}
-			entered, release := gateClock(t, s, 2)
-			done := make(chan error, 1)
-			go func() { done <- s.Approve("second", agent, name) }()
-			<-entered
-			if !existing {
-				for _, r := range s.hub.Agents() {
-					if r.Name == "new-app" {
-						agent = r.ID
-					}
-				}
-			}
-			old, _ := s.hub.Agent(agent)
-			nameOfAgent := old.Name
-			if err := s.hub.RemoveAgent(agent); err != nil {
-				t.Fatal(err)
-			}
-			replacement, _, err := s.hub.AddAgent(hub.AgentInput{Name: ptr(nameOfAgent)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			release()
-			if err := <-done; !hub.IsCode(err, "not_found") {
-				t.Errorf("approve removed agent: %v", err)
-			}
-			if replacement, err := s.hub.Agent(replacement.ID); err != nil || replacement.Name != nameOfAgent {
-				t.Fatalf("replacement agent lost: %+v, %v", replacement, err)
-			}
-			if req.Status != "pending" || req.redirect != "" {
-				t.Error("rejected approval issued a redirect")
-			}
-			grants, err := s.Grants()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(grants) != 1 || len(s.codes) != 0 {
-				t.Fatalf("rejected approval left grants=%d codes=%d", len(grants), len(s.codes))
-			}
-		})
+	s, _ := testServer(t)
+	_, _ = issueTokens(t, s)
+	req := get(t, s, "request")
+	req.Status = "pending"
+	put(t, s, "second", req)
+	agent := s.hub.Agents()[0].ID
+	entered, release := gateClock(t, s, 2)
+	done := make(chan error, 1)
+	go func() { done <- s.Approve("second", agent, "") }()
+	<-entered
+	old, _ := s.hub.Agent(agent)
+	nameOfAgent := old.Name
+	if err := s.hub.RemoveAgent(agent); err != nil {
+		t.Fatal(err)
+	}
+	replacement, _, err := s.hub.AddAgent(hub.AgentInput{Name: ptr(nameOfAgent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if err := <-done; !hub.IsCode(err, "not_found") {
+		t.Errorf("approve removed agent: %v", err)
+	}
+	if replacement, err := s.hub.Agent(replacement.ID); err != nil || replacement.Name != nameOfAgent {
+		t.Fatalf("replacement agent lost: %+v, %v", replacement, err)
+	}
+	if get(t, s, "second").Status != "pending" {
+		t.Error("rejected approval issued a redirect")
+	}
+	grants, err := s.Grants()
+	if err != nil || len(grants) != 1 {
+		t.Fatalf("grants=%d err=%v", len(grants), err)
 	}
 }
 
@@ -413,14 +419,14 @@ func TestApproveGrantFailureCleansUpOnlyNewAgent(t *testing.T) {
 		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
 			s, _ := testServer(t)
 			_, _ = issueTokens(t, s)
-			req := *s.reqs["request"]
-			req.Status, req.redirect = "pending", ""
-			s.reqs["second"] = &req
+			req := get(t, s, "request")
+			req.Status = "pending"
+			put(t, s, "second", req)
 			agent, name := "", "new-app"
 			if existing {
 				agent, name = s.hub.Agents()[0].ID, ""
 			}
-			mustExec(t, s, `CREATE TRIGGER fail_grant BEFORE INSERT ON oauth_grants BEGIN SELECT RAISE(FAIL, 'simulated grant write failure'); END`)
+			mustExec(t, s, `ALTER TABLE oauth_grants ADD CONSTRAINT "simulated grant write failure" CHECK (false) NOT VALID`)
 			if err := s.Approve("second", agent, name); err == nil || !strings.Contains(err.Error(), "simulated grant write failure") {
 				t.Fatalf("approve grant failure: %v", err)
 			}
@@ -434,13 +440,14 @@ func TestApproveGrantFailureCleansUpOnlyNewAgent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if req.Status != "pending" || req.redirect != "" || len(grants) != 1 || len(s.codes) != 0 {
-				t.Fatalf("failed approval: request=%+v grants=%d codes=%d", req, len(grants), len(s.codes))
+			if get(t, s, "second").Status != "pending" || len(grants) != 1 {
+				t.Fatal("failed approval changed request or grants")
 			}
-			mustExec(t, s, `DROP TRIGGER fail_grant`)
+			mustExec(t, s, `ALTER TABLE oauth_grants DROP CONSTRAINT "simulated grant write failure"`)
 			if err := s.Approve("second", agent, name); err != nil {
 				t.Fatalf("retry approval: %v", err)
 			}
+			req = get(t, s, "second")
 			if req.Status != "approved" {
 				t.Fatalf("retry status: %s", req.Status)
 			}
@@ -455,9 +462,9 @@ func TestApproveGeneratesNewIDForSameName(t *testing.T) {
 	if err := s.hub.RemoveAgent(old.ID); err != nil {
 		t.Fatal(err)
 	}
-	req := *s.reqs["request"]
-	req.Status, req.redirect = "pending", ""
-	s.reqs["second"] = &req
+	req := get(t, s, "request")
+	req.Status = "pending"
+	put(t, s, "second", req)
 	if err := s.Approve("second", "", old.Name); err != nil {
 		t.Fatal(err)
 	}

@@ -5,7 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"net/http"
-	"reflect"
+
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -96,15 +96,11 @@ func TestEventsSubscribeDeliverRetryIsolateUnsubscribe(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = probe.Body.Close()
-	before := len(h.Events.Deliveries())
+	before := rx.count()
 	h.assign("dots", "retry me")
 	h.Events.Settle()
-	var statuses []int
-	for _, d := range h.Events.Deliveries()[before:] {
-		statuses = append(statuses, d.Status)
-	}
-	if !reflect.DeepEqual(statuses, []int{503, 503, 200}) {
-		t.Fatal(statuses)
+	if rx.count()-before != 3 || failures.Load() != 0 {
+		t.Fatal("expected two failures and a successful delivery")
 	}
 	until(t, func() bool { r, _ := h.Hub.Agent(h.agentID("dots")); return r.LastWake != nil && r.LastWake.OK })
 
@@ -148,7 +144,7 @@ func TestExpiredSubscriptionsAreNotDelivered(t *testing.T) {
 	rx := newReceiver(t, challengeEcho)
 	h.rpc(token, "events/subscribe", map[string]any{"name": "inbox.message", "delivery": map[string]any{"mode": "webhook", "url": rx.URL, "secret": secret(t)}, "ttlMs": 60000})
 	db := h.DB()
-	if _, err := db.ExecContext(context.Background(), `UPDATE event_subs SET expires_ms = ?`, time.Now().Add(-time.Second).UnixMilli()); err != nil {
+	if _, err := db.ExecContext(context.Background(), `UPDATE event_subs SET expires_ms = $1`, time.Now().Add(-time.Second).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	h.assign("dots", "x")

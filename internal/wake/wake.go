@@ -5,6 +5,7 @@ package wake
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -13,7 +14,6 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/progamesigner/heimdall/internal/hub"
@@ -55,16 +55,12 @@ type Options struct {
 }
 
 type Waker struct {
-	hub     *hub.Hub
-	log     *slog.Logger
+	hub *hub.Hub
+
 	opts    Options
 	webhook *http.Client
 	gaps    map[string]time.Duration
-	mu      sync.Mutex
-	timers  map[string]*time.Timer
-	last    map[string]time.Time
 	wg      inflight.Group
-	stopped bool
 }
 
 func New(h *hub.Hub, log *slog.Logger, opts Options) *Waker {
@@ -90,72 +86,100 @@ func New(h *hub.Hub, log *slog.Logger, opts Options) *Waker {
 	for k, v := range opts.MinInterval {
 		gaps[k] = v
 	}
-	w := &Waker{hub: h, log: log, opts: opts, gaps: gaps, timers: map[string]*time.Timer{}, last: map[string]time.Time{}}
+	w := &Waker{hub: h, opts: opts, gaps: gaps}
 	w.webhook = netguard.Client(30 * time.Second)
 	if opts.AllowInsecure {
 		w.webhook = opts.HTTP
 	}
-	h.On(func(n hub.Note) { w.Schedule(n.Recipient) })
-	for _, a := range h.Agents() {
-		if _, unacked, err := h.Newest(a.ID); err == nil && unacked > 0 {
-			w.Schedule(a.ID)
-		}
-	}
+	w.wg.Start(log, w.claim)
 	return w
 }
 
-// Schedule wakes the agent after the debounce, or later if the provider's interval is not up.
-func (w *Waker) Schedule(id string) {
-	a, err := w.hub.Agent(id)
-	if err != nil || a.Wake.Type == "none" || a.Wake.Type == "mcp_events" {
-		return
+func (w *Waker) claim() (func() error, error) {
+	db := w.hub.DB()
+	var id string
+	var seq int64
+	var lease time.Time
+	var attempt int
+	err := db.QueryRow(`WITH job AS (
+    SELECT agent FROM wakes
+    WHERE (lease IS NULL OR lease <= now()) AND ready <= now()
+      AND queued + $1 * interval '1 microsecond' <= now()
+    ORDER BY queued LIMIT 1 FOR UPDATE SKIP LOCKED
+ )
+ UPDATE wakes w SET lease = clock_timestamp() + interval '1 minute'
+ FROM job WHERE w.agent = job.agent
+ RETURNING w.agent, w.seq, w.lease, w.attempt`, w.opts.Debounce.Microseconds()).Scan(&id, &seq, &lease, &attempt)
+	if err != nil {
+		return nil, err
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.stopped || w.timers[id] != nil {
-		return
-	}
-	last := w.last[id]
-	if a.LastWake != nil && a.LastWake.At.After(last) {
-		last = a.LastWake.At
-	}
-	delay := max(w.opts.Debounce, time.Until(last.Add(w.gaps[a.Wake.Type])))
-	w.wg.Add()
-	w.timers[id] = time.AfterFunc(delay, func() {
-		defer w.wg.Done()
-		w.mu.Lock()
-		delete(w.timers, id)
-		stopped := w.stopped
-		w.mu.Unlock()
-		if !stopped {
-			w.fire(id)
-		}
-	})
+	return func() error { return w.fire(id, seq, lease, attempt) }, nil
 }
 
-func (w *Waker) fire(id string) {
+func (w *Waker) fire(id string, seq int64, lease time.Time, attempt int) error {
+	if err := w.hub.Sync(context.Background()); err != nil {
+		return err
+	}
 	a, err := w.hub.Agent(id)
 	if err != nil {
-		return
+		return nil
 	}
-	for attempt := 0; attempt <= w.opts.Retries; attempt++ {
-		text, unacked, err := Text(w.hub, a)
-		if err != nil || unacked == 0 {
-			return
+	db := w.hub.DB()
+	gap := w.gaps[a.Wake.Type]
+	if a.LastWake != nil && attempt == 0 {
+		ready := a.LastWake.At.Add(gap)
+		res, err := db.Exec("UPDATE wakes SET ready=$3, lease=NULL WHERE agent=$1 AND lease=$2 AND $3>now()", id, lease, ready)
+		if err != nil {
+			return err
 		}
-		w.mu.Lock()
-		w.last[id] = time.Now()
-		w.mu.Unlock()
-		ok, detail, retry := w.deliver(a, text, unacked)
-		w.hub.RecordWake(id, a.Wake.Type, ok, detail)
-		w.mu.Lock()
-		stopped := w.stopped
-		w.mu.Unlock()
-		if ok || !retry || stopped {
-			return
+		if n, _ := res.RowsAffected(); n > 0 {
+			return nil
 		}
-		time.Sleep(w.opts.Backoff(attempt))
 	}
+	finish := func(tx *sql.Tx) error {
+		// Mail arriving during delivery needs a fresh wake.
+		res, err := tx.Exec("DELETE FROM wakes WHERE agent=$1 AND lease=$2 AND seq=$3", id, lease, seq)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return release(tx, id, lease, 0, 0)
+		}
+		return nil
+	}
+	text, unacked, err := Text(w.hub, a)
+	if err != nil {
+		return err
+	}
+	if unacked == 0 || a.Wake.Type == "none" || a.Wake.Type == "mcp_events" {
+		return w.hub.WhileLive(id, finish)
+	}
+	// Reserve the provider interval even if the process dies during the request.
+	res, err := db.Exec(`UPDATE wakes SET ready=clock_timestamp()+$3 * interval '1 microsecond'
+ WHERE agent=$1 AND lease=$2 AND lease>now()`, id, lease, gap.Microseconds())
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
+	}
+	ok, detail, retry := w.deliver(a, text, unacked)
+	if retry && attempt < w.opts.Retries {
+		finish = func(tx *sql.Tx) error { return release(tx, id, lease, attempt+1, w.opts.Backoff(attempt)) }
+	}
+	return w.hub.RecordWake(id, a.Wake.Type, ok, detail, finish)
+}
+
+func release(tx *sql.Tx, id string, lease time.Time, attempt int, delay time.Duration) error {
+	res, err := tx.Exec(`UPDATE wakes SET lease=NULL, attempt=$3, ready=clock_timestamp()+$4 * interval '1 microsecond'
+ WHERE agent=$1 AND lease=$2`, id, lease, attempt, delay.Microseconds())
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 func (w *Waker) deliver(a hub.Agent, text string, unacked int) (ok bool, detail string, retry bool) {
@@ -238,22 +262,9 @@ func clip(s string, n int) string {
 	return s
 }
 
-// Stop drops pending wakes and waits for running ones.
-func (w *Waker) Stop() {
-	w.mu.Lock()
-	w.stopped = true
-	for id, t := range w.timers {
-		if t.Stop() {
-			w.wg.Done()
-		}
-		delete(w.timers, id)
-	}
-	w.mu.Unlock()
-	w.wg.Wait()
-}
-
-// Idle waits until nothing is scheduled or running (tests).
-func (w *Waker) Idle() { w.wg.Wait() }
+func (w *Waker) StopClaiming() { w.wg.Stop() }
+func (w *Waker) Stop()         { w.wg.Stop(); w.wg.Wait() }
+func (w *Waker) Idle()         { inflight.Idle(w.hub.DB(), "wakes") }
 
 // Text is what a woken agent reads: how much is new, the newest item, and what to do.
 func Text(h *hub.Hub, a hub.Agent) (string, int, error) {

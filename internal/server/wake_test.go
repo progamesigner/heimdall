@@ -6,16 +6,15 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/progamesigner/heimdall/internal/hub"
 	"github.com/progamesigner/heimdall/internal/server"
 	"github.com/progamesigner/heimdall/internal/store"
+	"github.com/progamesigner/heimdall/internal/testpg"
 	"github.com/progamesigner/heimdall/internal/wake"
 	"github.com/progamesigner/heimdall/internal/webhooks"
 )
@@ -30,14 +29,14 @@ func TestFailedStartDoesNotWakePendingAgents(t *testing.T) {
 	for _, listener := range []string{"public", "owner"} {
 		t.Run(listener, func(t *testing.T) {
 			ctx := context.Background()
-			dir := t.TempDir()
+			dsn := testpg.URL(t)
 			log := slog.New(slog.NewTextHandler(io.Discard, nil))
-			st, err := store.Open(ctx, filepath.Join(dir, "heimdall.db"))
+			st, err := store.Open(ctx, dsn)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = st.Close() })
-			h, err := hub.New(ctx, st, log)
+			h, err := hub.New(ctx, st)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -59,7 +58,7 @@ func TestFailedStartDoesNotWakePendingAgents(t *testing.T) {
 			defer occupied.Close()
 			calls := make(chan struct{}, 2)
 			cfg := server.Config{
-				DataDir: dir, OwnerToken: "test", Log: log,
+				DatabaseURL: dsn, OwnerToken: "test", Log: log,
 				PublicAddr: "127.0.0.1:0", OwnerAddr: "127.0.0.1:0",
 				Wake: wake.Options{Debounce: 30 * time.Millisecond, Run: func(context.Context, []string, string) (int, string) {
 					calls <- struct{}{}
@@ -97,21 +96,19 @@ func TestFailedStartDoesNotWakePendingAgents(t *testing.T) {
 func TestWebhookWakeBatchesABurstWithBearer(t *testing.T) {
 	rx := newReceiver(t, nil)
 	h := start(t, withWake(func(c *server.Config) {
-		c.Wake.Debounce = 80 * time.Millisecond
+		c.Wake.Debounce = 500 * time.Millisecond
 		c.Wake.MinInterval = gaps(0)
 		c.Wake.HTTP = &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	}))
 	addAgent(t, h, "grok", &hub.Wake{Type: "webhook", URL: rx.URL + "/fire", Bearer: "gk_secret"})
 	id := h.agentID("grok")
-	// Keep the burst inside the debounce window even when SQLite commits are slow.
-	synctest.Test(t, func(t *testing.T) {
-		for _, title := range []string{"one", "two", "three"} {
-			if _, err := h.Hub.Send(hub.Owner, hub.SendInput{To: []string{id}, Type: "assignment", Title: title}); err != nil {
-				t.Fatal(err)
-			}
+
+	for _, title := range []string{"one", "two", "three"} {
+		if _, err := h.Hub.Send(hub.Owner, hub.SendInput{To: []string{id}, Type: "assignment", Title: title}); err != nil {
+			t.Fatal(err)
 		}
-		h.Waker.Idle()
-	})
+	}
+	h.Waker.Idle()
 	g := rx.all()
 	if len(g) != 1 {
 		t.Fatal("a burst must wake once", len(g))
@@ -155,14 +152,12 @@ func TestSecondBurstWaitsForTheInterval(t *testing.T) {
 // Protects against needless wakes: news acknowledged within the debounce wakes nobody.
 func TestNoWakeWhenAcked(t *testing.T) {
 	rx := newReceiver(t, nil)
-	h := start(t, withWake(func(c *server.Config) { c.Wake.MinInterval = gaps(0) }))
+	h := start(t, withWake(func(c *server.Config) { c.Wake.Debounce = 500 * time.Millisecond; c.Wake.MinInterval = gaps(0) }))
 	addAgent(t, h, "grok", &hub.Wake{Type: "webhook", URL: rx.URL})
-	// Keep the ack inside the debounce window even when SQLite commits are slow.
-	synctest.Test(t, func(t *testing.T) {
-		h.assign("grok", "a")
-		_, _ = h.Hub.Ack(h.agentID("grok"), []int64{h.Hub.Seq()})
-		h.Waker.Idle()
-	})
+
+	h.assign("grok", "a")
+	_, _ = h.Hub.Ack(h.agentID("grok"), []int64{h.Hub.Seq()})
+	h.Waker.Idle()
 	if rx.count() != 0 {
 		t.Fatal("woken for acknowledged news")
 	}

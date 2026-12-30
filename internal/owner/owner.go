@@ -68,20 +68,27 @@ type State struct {
 }
 
 // Snapshot is the owner's whole view, with pending OAuth connections among what needs them.
-func (a *API) Snapshot() State {
+func (a *API) Snapshot() (State, error) {
 	now := time.Now()
 	s := State{Snapshot: a.Hub.Snapshot(now), Agents: []PublicAgent{}}
-	subscribed := a.Events.Subscribers(now)
+	subscribed, err := a.Events.Subscribers(now)
+	if err != nil {
+		return State{}, err
+	}
 	for _, ag := range a.Hub.Agents() {
 		s.Agents = append(s.Agents, publicAgent(ag, s.Unacked[ag.ID], subscribed[ag.ID]))
 	}
 	s.Residents, s.ResidentNames = s.Agents, s.AgentNames
-	for _, p := range a.OAuth.Pending() {
+	pending, err := a.OAuth.Pending()
+	if err != nil {
+		return State{}, err
+	}
+	for _, p := range pending {
 		text := fmt.Sprintf("%s wants to connect, returning to %s · code %s", p.ClientName, p.RedirectHost, p.Code)
 		s.NeedsYou = append(s.NeedsYou, hub.Need{Kind: "connect", ID: p.ID, From: p.ClientName, Text: text, At: p.Created})
 	}
 	slices.SortStableFunc(s.NeedsYou, func(a, b hub.Need) int { return a.At.Compare(b.At) })
-	return s
+	return s, nil
 }
 
 func (a *API) Routes(mux *http.ServeMux) {
@@ -90,6 +97,10 @@ func (a *API) Routes(mux *http.ServeMux) {
 			given := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 			if a.Token == "" || subtle.ConstantTimeCompare([]byte(given), []byte(a.Token)) != 1 {
 				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+				return
+			}
+			if err := a.Hub.Sync(r.Context()); err != nil {
+				writeJSON(w, 503, map[string]string{"error": "database unavailable"})
 				return
 			}
 			status, out, err := fn(r)
@@ -113,7 +124,10 @@ func (a *API) Routes(mux *http.ServeMux) {
 	}
 	ok := map[string]bool{"ok": true}
 
-	route("GET /api/state", func(r *http.Request) (int, any, error) { return 200, a.Snapshot(), nil })
+	route("GET /api/state", func(r *http.Request) (int, any, error) {
+		s, err := a.Snapshot()
+		return 200, s, err
+	})
 	route("GET /api/wait", func(r *http.Request) (int, any, error) {
 		since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
 		secs, err := strconv.Atoi(r.URL.Query().Get("timeout"))
@@ -125,6 +139,9 @@ func (a *API) Routes(mux *http.ServeMux) {
 			select {
 			case <-changed:
 			case <-time.After(time.Duration(min(secs, 55)) * time.Second):
+				if err := a.Hub.Sync(r.Context()); err != nil {
+					return 0, nil, err
+				}
 			case <-r.Context().Done():
 			}
 		}
@@ -181,7 +198,11 @@ func (a *API) Routes(mux *http.ServeMux) {
 		if g == nil {
 			g = []oauth.Grant{}
 		}
-		return 200, map[string]any{"pending": a.OAuth.Pending(), "grants": g}, err
+		if err != nil {
+			return 0, nil, err
+		}
+		pending, err := a.OAuth.Pending()
+		return 200, map[string]any{"pending": pending, "grants": g}, err
 	})
 	route("POST /api/connections/requests/{id}/approve", input(200, func(id string, in struct{ Agent, Name string }) (any, error) {
 		return ok, a.OAuth.Approve(id, in.Agent, in.Name)

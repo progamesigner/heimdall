@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/progamesigner/heimdall/internal/server"
+	"github.com/progamesigner/heimdall/internal/testpg"
 )
 
 func errCode(r rpcResult) float64 {
@@ -89,8 +90,8 @@ func TestTokenInPathForNoAuthClients(t *testing.T) {
 // The acceptance flow. Protects delivery between agents end to end: B is away when A writes,
 // the hub restarts, and the answer still finds A, matched to its question.
 func TestMessageWaitsForAnOfflineAgentAndTheReplyComesBack(t *testing.T) {
-	dir := t.TempDir()
-	same := func(c *server.Config) { c.DataDir = dir }
+	dsn := testpg.URL(t)
+	same := func(c *server.Config) { c.DatabaseURL = dsn }
 	h := start(t, same)
 	a, b, c := addAgent(t, h, "a", nil), addAgent(t, h, "b", nil), addAgent(t, h, "c", nil)
 	if status, out := h.owner("PATCH", "/api/agents/@a", map[string]any{"contacts": map[string]string{"@b": "message"}}); status != 200 {
@@ -130,8 +131,8 @@ func TestMessageWaitsForAnOfflineAgentAndTheReplyComesBack(t *testing.T) {
 
 // Protects delegation end to end: the result reaches whoever gave the work, across a restart.
 func TestAssignmentRunsToItsResult(t *testing.T) {
-	dir := t.TempDir()
-	same := func(c *server.Config) { c.DataDir = dir }
+	dsn := testpg.URL(t)
+	same := func(c *server.Config) { c.DatabaseURL = dsn }
 	h := start(t, same)
 	a, b, c := addAgent(t, h, "a", nil), addAgent(t, h, "b", nil), addAgent(t, h, "c", nil)
 	h.owner("PATCH", "/api/agents/@a", map[string]any{"contacts": map[string]string{"@b": "assign"}})

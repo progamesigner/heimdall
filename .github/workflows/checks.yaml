@@ -36,6 +36,18 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    env:
+      HEIMDALL_TEST_POSTGRES_URL: postgres://postgres:test@localhost:5432/heimdall?sslmode=disable
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: heimdall
+          POSTGRES_PASSWORD: test
+        ports:
+        - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d heimdall" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - uses: progamesigner/workflow-validator-action@89f560e6e35bd742b601428af354acb453ee93d5 # v1.0.0
@@ -46,4 +58,3 @@ jobs:
     - run: go test -race ./...
     - run: docker build -t heimdall:test .
     - run: test "$(docker run --rm heimdall:test version)" = "v$(cat VERSION)"
-    - run: for storage in "" "-v heimdall-test:/data" "--read-only --tmpfs /data:uid=65532,gid=65532"; do docker run --rm $storage heimdall:test owner-token > /dev/null; done

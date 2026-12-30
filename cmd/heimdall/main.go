@@ -15,12 +15,10 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 
 	"github.com/progamesigner/heimdall/internal/server"
-	"github.com/progamesigner/heimdall/internal/store"
 )
 
 var version = "dev"
@@ -28,9 +26,6 @@ var version = "dev"
 const usage = `usage:
   heimdall version
   heimdall serve [-public 127.0.0.1:7841] [-owner 127.0.0.1:7842] [-public-url https://heimdall.example.com]
-  heimdall backup <file>
-  heimdall restore <file>
-  heimdall owner-token
   heimdall state
   heimdall agent add <name> [-handle muse] [-kind grok_bot] [-description text] [-wake '{"type":"webhook","url":"…"}']
   heimdall agent set <agent> [-name text] [-handle muse] [-description text] [-wake '<wake json>']
@@ -51,16 +46,8 @@ const usage = `usage:
 
 <agent> is an @handle or an ID.
 
-Environment: HEIMDALL_DATA (default ~/.local/state/heimdall), HEIMDALL_OWNER_URL (default http://127.0.0.1:7842),
+Environment: HEIMDALL_DATABASE_URL, HEIMDALL_OWNER_URL (default http://127.0.0.1:7842),
 HEIMDALL_OWNER_TOKEN, HEIMDALL_PUBLIC_URL, HEIMDALL_LOG_LEVEL (debug logs each MCP method).`
-
-func dataDir() string {
-	if d := os.Getenv("HEIMDALL_DATA"); d != "" {
-		return d
-	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".local", "state", "heimdall")
-}
 
 func env(key, def string) string {
 	if v := os.Getenv(key); v != "" {
@@ -88,20 +75,6 @@ func run(args []string) error {
 		return nil
 	case "serve":
 		return serve(rest)
-	case "backup", "restore":
-		if len(rest) != 1 {
-			return fmt.Errorf("%s <file>", cmd)
-		}
-		if cmd == "backup" {
-			return store.Backup(context.Background(), filepath.Join(dataDir(), "heimdall.db"), rest[0])
-		}
-		return restore(context.Background(), dataDir(), rest[0])
-	case "owner-token":
-		t, err := ownerToken()
-		if err == nil {
-			fmt.Println(t)
-		}
-		return err
 	case "state":
 		return call("GET", "/api/state", nil)
 	case "agent":
@@ -195,11 +168,11 @@ func serve(args []string) error {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	s, err := server.Start(ctx, server.Config{Version: version, DataDir: dataDir(), PublicAddr: *public, OwnerAddr: *ownerAddr, PublicURL: *publicURL, OwnerToken: os.Getenv("HEIMDALL_OWNER_TOKEN"), Log: log})
+	s, err := server.Start(ctx, server.Config{Version: version, DatabaseURL: os.Getenv("HEIMDALL_DATABASE_URL"), PublicAddr: *public, OwnerAddr: *ownerAddr, PublicURL: *publicURL, OwnerToken: os.Getenv("HEIMDALL_OWNER_TOKEN"), Log: log})
 	if err != nil {
 		return err
 	}
-	log.Info("heimdall serving", "mcp", s.PublicURL+"/mcp", "owner", s.OwnerURL+"/api", "data", dataDir())
+	log.Info("heimdall serving", "mcp", s.PublicURL+"/mcp", "owner", s.OwnerURL+"/api")
 	<-ctx.Done()
 	return s.Close()
 }
@@ -282,17 +255,10 @@ func connect(args []string) error {
 	return errors.New("connect approve|deny|revoke <id>")
 }
 
-func ownerToken() (string, error) {
-	if token := os.Getenv("HEIMDALL_OWNER_TOKEN"); token != "" {
-		return token, nil
-	}
-	return server.OwnerToken(dataDir())
-}
-
 func request(method, path string, in any) ([]byte, error) {
-	token, err := ownerToken()
-	if err != nil {
-		return nil, err
+	token := os.Getenv("HEIMDALL_OWNER_TOKEN")
+	if token == "" {
+		return nil, errors.New("HEIMDALL_OWNER_TOKEN is required")
 	}
 	var body io.Reader
 	if in != nil {

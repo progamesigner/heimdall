@@ -69,6 +69,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "stream not supported", http.StatusMethodNotAllowed)
 		return
 	}
+	if err := h.Hub.Sync(r.Context()); err != nil {
+		http.Error(w, "database unavailable", 503)
+		return
+	}
 	unauthorized := func() {
 		if r.PathValue("token") != "" {
 			http.Error(w, `{"error":"invalid_token"}`, http.StatusUnauthorized)

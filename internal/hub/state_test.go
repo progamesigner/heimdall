@@ -1,24 +1,24 @@
 package hub
 
 import (
-	"path/filepath"
 	"reflect"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/progamesigner/heimdall/internal/store"
+	"github.com/progamesigner/heimdall/internal/testpg"
 )
 
-// Protects restarts: state folded live equals state replayed from disk, for every event type.
+// Live and replayed state must agree for every event type.
 func TestReplayRebuildsTheLiveState(t *testing.T) {
 	ctx := t.Context()
-	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "heimdall.db"))
+	st, err := store.Open(ctx, testpg.URL(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	h, err := New(ctx, st, nil)
+	h, err := New(ctx, st)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestReplayRebuildsTheLiveState(t *testing.T) {
 	must(err)
 	_, err = h.Ack(b, []int64{page.Items[0].Seq})
 	must(err)
-	h.RecordWake(a, "webhook", true, "HTTP 204")
+	h.RecordWake(a, "webhook", true, "HTTP 204", nil)
 	_, err = h.Send(a, SendInput{To: []string{gone}, Type: "assignment", Title: "y", IdempotencyKey: "gone"})
 	must(err)
 	_, err = h.Send(gone, SendInput{To: []string{"@owner"}, Type: "question", Content: "still there?"})
@@ -74,7 +74,7 @@ func TestReplayRebuildsTheLiveState(t *testing.T) {
 	if len(types) != 12 {
 		t.Fatalf("the script covers %d event types: %v", len(types), types)
 	}
-	again, err := New(ctx, st, nil)
+	again, err := New(ctx, st)
 	must(err)
 	if !reflect.DeepEqual(h.state, again.state) {
 		t.Fatalf("live and replayed state differ:\n%+v\n%+v", h.state, again.state)

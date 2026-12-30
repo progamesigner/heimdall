@@ -255,11 +255,32 @@ func (s *state) handleOf(id string) string {
 	return "@" + id
 }
 
-// apply folds one event in and returns the agents it is news for.
-func (s *state) apply(e Ev) []string {
+func (s *state) recipients(e Ev) []string {
+	d := e.D
+	switch e.Type {
+	case "message.sent", "assignment.created":
+		return d.To
+	case "assignment.updated":
+		// Starting without a word is visible in assignment_get and does not wake anyone.
+		if a := s.assignments[d.ID]; a != nil && (d.Note != nil || d.Status == "waiting" || Final(d.Status) || e.Actor == Owner) {
+			return slices.DeleteFunc([]string{a.From, a.To}, func(id string) bool { return id == e.Actor })
+		}
+	case "assignment.cancel_requested":
+		if a := s.assignments[d.ID]; a != nil {
+			return []string{a.To}
+		}
+	case "approval.decided":
+		if p := s.approvals[d.ID]; p != nil {
+			return []string{p.From}
+		}
+	}
+	return nil
+}
+
+func (s *state) apply(e Ev) {
 	s.seq = e.Seq
 	d := e.D
-	var to []string
+	to := s.recipients(e)
 	item := entry{seq: e.Seq, at: e.At, from: e.Actor}
 	if d.Idem != "" {
 		s.keyed[e.Actor+"\x00"+d.Idem] = e
@@ -294,7 +315,7 @@ func (s *state) apply(e Ev) []string {
 				delete(s.needs, original.ID)
 			}
 		}
-		to, item.kind, item.message = d.To, d.Kind, m
+		item.kind, item.message = d.Kind, m
 		if slices.Contains(d.To, Owner) {
 			n := Need{order: e.Seq, ID: d.ID, From: e.Actor, Text: cmp.Or(d.Title, d.Content), At: e.At, AssignmentID: d.AssignmentID, Options: d.Options}
 			switch {
@@ -316,7 +337,7 @@ func (s *state) apply(e Ev) []string {
 		a := &Assignment{ID: d.ID, From: e.Actor, To: d.To[0], Title: d.Title, Description: d.Content, Status: "queued", CreatedAt: e.At, UpdatedAt: e.At}
 		s.assignments[d.ID] = a
 		s.track(a)
-		to, item.kind, item.assignment = d.To, "assignment", a
+		item.kind, item.assignment = "assignment", a
 	case "assignment.updated":
 		if a := s.assignments[d.ID]; a != nil {
 			a.Status, a.UpdatedAt = d.Status, e.At
@@ -330,11 +351,7 @@ func (s *state) apply(e Ev) []string {
 				a.Result = d.Result
 			}
 			s.track(a)
-			// Starting without a word is visible in assignment_get and not worth waking anyone.
-			if d.Note != nil || d.Status == "waiting" || Final(d.Status) || e.Actor == Owner {
-				to = slices.DeleteFunc([]string{a.From, a.To}, func(id string) bool { return id == e.Actor })
-				item.kind, item.assignment, item.content = "assignment_update", a, withDetail(d.Status, d.Note)
-			}
+			item.kind, item.assignment, item.content = "assignment_update", a, withDetail(d.Status, d.Note)
 			delete(s.needs, d.ID)
 			if a.From == Owner && (d.Status == "failed" || d.Status == "waiting") {
 				s.needs[d.ID] = Need{order: e.Seq, Kind: "assignment." + d.Status, ID: d.ID, From: a.To, Text: withDetail(a.Title, a.Note), At: e.At, AssignmentID: d.ID}
@@ -344,7 +361,7 @@ func (s *state) apply(e Ev) []string {
 		if a := s.assignments[d.ID]; a != nil {
 			a.CancelRequested, a.UpdatedAt = true, e.At
 			s.recentAssignments.touch(a, 200)
-			to, item.kind, item.assignment, item.content = []string{a.To}, "cancel_request", a, withDetail("stop and set status to cancelled", d.Note)
+			item.kind, item.assignment, item.content = "cancel_request", a, withDetail("stop and set status to cancelled", d.Note)
 		}
 	case "approval.requested":
 		s.bump(d.ID)
@@ -356,7 +373,7 @@ func (s *state) apply(e Ev) []string {
 		delete(s.needs, d.ID)
 		if p := s.approvals[d.ID]; p != nil {
 			p.Decision, p.DecidedAt = d.Decision, &e.At
-			to, item.kind, item.approval, item.content = []string{p.From}, "decision", p, d.Decision
+			item.kind, item.approval, item.content = "decision", p, d.Decision
 		}
 	case "inbox.acked":
 		if box := s.inboxes[e.Actor]; box != nil {
@@ -370,7 +387,6 @@ func (s *state) apply(e Ev) []string {
 		}
 	}
 
-	var news []string
 	for _, id := range to {
 		if !s.live(id) {
 			continue // the owner has needs instead of an inbox, and a removed agent reads nothing
@@ -381,9 +397,9 @@ func (s *state) apply(e Ev) []string {
 			s.inboxes[id] = box
 		}
 		box.add(item)
-		news = append(news, id)
+
 	}
-	return news
+
 }
 
 // describe copies the set fields; readers hold copies of Agent, so maps are replaced, not edited.

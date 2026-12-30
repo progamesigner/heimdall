@@ -1,4 +1,4 @@
-// Package store keeps Heimdall in SQLite: the append-only event log that all hub
+// Package store keeps Heimdall in PostgreSQL: the append-only event log that all hub
 // state is folded from, and side tables for secrets that must stay out of the log.
 package store
 
@@ -7,17 +7,16 @@ import (
 	"database/sql"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"net/url"
 	"time"
 
-	_ "modernc.org/sqlite"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 //go:embed schema.sql
 var schema string
 
-// schemaVersion marks files that schema.sql created; change both together.
 const schemaVersion = 1
 
 // Event is one row of the log.
@@ -33,20 +32,14 @@ type Store struct {
 	db *sql.DB
 }
 
-// Open opens the SQLite file at path and creates its schema if it is new.
-func Open(ctx context.Context, path string) (*Store, error) {
-	q := url.Values{}
-	// busy_timeout first: switching to WAL needs a lock another process may hold.
-	q.Add("_pragma", "busy_timeout(5000)")
-	q.Add("_pragma", "journal_mode(WAL)")
-	q.Add("_pragma", "foreign_keys(1)")
-	q.Add("_txlock", "immediate")
-	db, err := sql.Open("sqlite", "file:"+path+"?"+q.Encode())
+func Open(ctx context.Context, dsn string) (*Store, error) {
+	if dsn == "" {
+		return nil, errors.New("HEIMDALL_DATABASE_URL is required")
+	}
+	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, err
 	}
-	// One connection serializes writers, which SQLite needs anyway.
-	db.SetMaxOpenConns(1)
 	s := &Store{db: db}
 	if err := s.prepare(ctx); err != nil {
 		_ = db.Close()
@@ -60,35 +53,41 @@ func (s *Store) Close() error { return s.db.Close() }
 // DB is for the side tables (subscriptions, OAuth); the event log goes through Append.
 func (s *Store) DB() *sql.DB { return s.db }
 
-// prepare creates the schema in an empty file and refuses one that holds a different schema.
+// Begin serializes commands through commit, including sequence allocation and schema creation.
+func Begin(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(current_schema()::regnamespace::oid::bigint)`); err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	return tx, nil
+}
+
 func (s *Store) prepare(ctx context.Context) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := Begin(ctx, s.db)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var tables int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema`).Scan(&tables); err != nil {
+	var empty bool
+	if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = current_schema()::regnamespace)`).Scan(&empty); err != nil {
 		return err
 	}
-	if tables > 0 {
-		return checkSchema(ctx, tx)
+	if empty {
+		if _, err := tx.ExecContext(ctx, schema+fmt.Sprintf("INSERT INTO schema_version (version) VALUES (%d)", schemaVersion)); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
-	if _, err := tx.ExecContext(ctx, schema+fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func checkSchema(ctx context.Context, db interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}) error {
 	var version int
-	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT version FROM schema_version`).Scan(&version); err != nil {
 		return err
 	}
 	if version != schemaVersion {
-		return fmt.Errorf("database schema is version %d, but this heimdall needs %d; use a new data directory", version, schemaVersion)
+		return fmt.Errorf("database schema is version %d, but this heimdall needs %d", version, schemaVersion)
 	}
 	return nil
 }
@@ -101,7 +100,7 @@ type WakeSecret struct {
 // Append writes one event and returns it with its sequence number. also, when set, changes side
 // tables or adds events in the same transaction.
 func (s *Store) Append(ctx context.Context, typ, actor string, data any, also func(*sql.Tx) error) (Event, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := Begin(ctx, s.db)
 	if err != nil {
 		return Event{}, err
 	}
@@ -127,33 +126,32 @@ func AppendTx(ctx context.Context, tx *sql.Tx, typ, actor string, data any) (Eve
 	if err != nil {
 		return Event{}, err
 	}
-	at := time.Now().UTC().Truncate(time.Millisecond)
-	var seq int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO events (at_ms, type, actor, data) VALUES (?, ?, ?, ?) RETURNING seq`,
-		at.UnixMilli(), typ, actor, string(raw)).Scan(&seq)
+	var seq, ms int64
+	err = tx.QueryRowContext(ctx, `INSERT INTO events(at_ms,type,actor,data)
+ VALUES (floor(extract(epoch FROM clock_timestamp())*1000),$1,$2,$3) RETURNING seq,at_ms`, typ, actor, string(raw)).Scan(&seq, &ms)
 	if err != nil {
 		return Event{}, err
 	}
-	return Event{Seq: seq, At: at, Type: typ, Actor: actor, Data: raw}, nil
+	return Event{Seq: seq, At: time.UnixMilli(ms).UTC(), Type: typ, Actor: actor, Data: raw}, nil
 }
 
 // SaveWakeSecret replaces an agent's wake credentials; empty ones need no row.
 func SaveWakeSecret(tx *sql.Tx, agent string, ws WakeSecret) error {
 	if ws == (WakeSecret{}) {
-		_, err := tx.Exec(`DELETE FROM wake_secrets WHERE agent = ?`, agent)
+		_, err := tx.Exec(`DELETE FROM wake_secrets WHERE agent = $1`, agent)
 		return err
 	}
-	_, err := tx.Exec(`INSERT OR REPLACE INTO wake_secrets (agent, bearer, secret, token) VALUES (?, ?, ?, ?)`, agent, ws.Bearer, ws.Secret, ws.Token)
+	_, err := tx.Exec(`INSERT INTO wake_secrets (agent, bearer, secret, token) VALUES ($1, $2, $3, $4) ON CONFLICT (agent) DO UPDATE SET bearer = excluded.bearer, secret = excluded.secret, token = excluded.token`, agent, ws.Bearer, ws.Secret, ws.Token)
 	return err
 }
 
 // Disconnect ends an agent's OAuth grants and forgets its callbacks and wake credentials.
 func Disconnect(tx *sql.Tx, agent string) error {
-	if _, err := tx.Exec(`UPDATE oauth_grants SET revoked_ms = ? WHERE agent = ? AND revoked_ms IS NULL`, time.Now().UnixMilli(), agent); err != nil {
+	if _, err := tx.Exec(`UPDATE oauth_grants SET revoked_ms = $1 WHERE agent = $2 AND revoked_ms IS NULL`, time.Now().UnixMilli(), agent); err != nil {
 		return err
 	}
-	for _, table := range []string{"event_subs", "verified_callbacks", "wake_secrets"} {
-		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE agent = ?`, agent); err != nil {
+	for _, table := range []string{"event_subs", "verified_callbacks", "wake_secrets", "wakes"} {
+		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE agent = $1`, agent); err != nil {
 			return err
 		}
 	}
@@ -161,8 +159,8 @@ func Disconnect(tx *sql.Tx, agent string) error {
 }
 
 // WakeSecrets returns every stored wake secret by agent.
-func (s *Store) WakeSecrets(ctx context.Context) (map[string]WakeSecret, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT agent, bearer, secret, token FROM wake_secrets`)
+func WakeSecrets(ctx context.Context, tx *sql.Tx) (map[string]WakeSecret, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT agent, bearer, secret, token FROM wake_secrets`)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +189,13 @@ func (s *Store) Since(ctx context.Context, seq int64) ([]Event, error) {
 
 // Replay holds the database connection while visiting events in log order.
 func (s *Store) Replay(ctx context.Context, seq int64, visit func(Event) error) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT seq, at_ms, type, actor, data FROM events WHERE seq > ? ORDER BY seq`, seq)
+	return Replay(ctx, s.db, seq, visit)
+}
+
+func Replay(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, seq int64, visit func(Event) error) error {
+	rows, err := db.QueryContext(ctx, `SELECT seq, at_ms, type, actor, data FROM events WHERE seq > $1 ORDER BY seq`, seq)
 	if err != nil {
 		return err
 	}

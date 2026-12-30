@@ -5,6 +5,8 @@
 package oauth
 
 import (
+	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -28,6 +30,7 @@ import (
 
 	"github.com/progamesigner/heimdall/internal/hub"
 	"github.com/progamesigner/heimdall/internal/netguard"
+	"github.com/progamesigner/heimdall/internal/store"
 )
 
 const (
@@ -69,14 +72,7 @@ type Request struct {
 	resource     string
 	issuer       string
 	csrf         string
-	attempts     int
-	grant        string
-	redirect     string
-}
-
-type authCode struct {
-	grant, clientID, redirectURI, challenge, resource string
-	expires                                           time.Time
+	nonce        string
 }
 
 type client struct {
@@ -93,8 +89,6 @@ type Server struct {
 	cfg    Config
 	fetch  *http.Client
 	mu     sync.Mutex
-	reqs   map[string]*Request
-	codes  map[string]*authCode
 	cimd   map[string]cimdEntry
 	nowFor func() time.Time
 }
@@ -107,7 +101,7 @@ type cimdEntry struct {
 func New(h *hub.Hub, db *sql.DB, log *slog.Logger, cfg Config) *Server {
 	cfg.Issuer = strings.TrimRight(cfg.Issuer, "/")
 	s := &Server{hub: h, db: db, log: log, cfg: cfg, fetch: netguard.Client(10 * time.Second),
-		reqs: map[string]*Request{}, codes: map[string]*authCode{}, cimd: map[string]cimdEntry{}, nowFor: time.Now}
+		cimd: map[string]cimdEntry{}, nowFor: time.Now}
 	if cfg.AllowInsecure {
 		s.fetch = &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
@@ -209,7 +203,7 @@ func (s *Server) Challenge(w http.ResponseWriter, r *http.Request, invalid bool)
 func (s *Server) Authenticate(r *http.Request, token string) (hub.Agent, bool) {
 	var id, resource string
 	var expires int64
-	err := s.db.QueryRowContext(r.Context(), `SELECT g.agent, g.resource, t.expires_ms FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id WHERE t.hash = ? AND t.kind = 'access' AND g.revoked_ms IS NULL`,
+	err := s.db.QueryRowContext(r.Context(), `SELECT g.agent, g.resource, t.expires_ms FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id WHERE t.hash = $1 AND t.kind = 'access' AND g.revoked_ms IS NULL`,
 		hash(token)).Scan(&id, &resource, &expires)
 	if err != nil || s.now().UnixMilli() >= expires || resource != s.Resource(r) {
 		return hub.Agent{}, false
@@ -277,19 +271,19 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client_metadata", "error_description": "token_endpoint_auth_method must be none, client_secret_post or client_secret_basic"})
 		return
 	}
-	tx, err := s.db.BeginTx(r.Context(), nil)
+	tx, err := store.Begin(r.Context(), s.db)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
 	defer tx.Rollback()
 	now := s.now()
-	if _, err := tx.ExecContext(r.Context(), `DELETE FROM oauth_clients WHERE created_ms <= ? AND NOT EXISTS (SELECT 1 FROM oauth_grants WHERE client_id = oauth_clients.id)`, now.Add(-registrationTTL).UnixMilli()); err != nil {
+	if _, err := tx.ExecContext(r.Context(), `DELETE FROM oauth_clients WHERE created_ms <= $1 AND NOT EXISTS (SELECT 1 FROM oauth_grants WHERE client_id = oauth_clients.id)`, now.Add(-registrationTTL).UnixMilli()); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
 	var n, recent int
-	if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*), COALESCE(SUM(created_ms > ?), 0) FROM oauth_clients`, now.Add(-time.Minute).UnixMilli()).Scan(&n, &recent); err != nil {
+	if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*), COUNT(*) FILTER (WHERE created_ms > $1) FROM oauth_clients`, now.Add(-time.Minute).UnixMilli()).Scan(&n, &recent); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
@@ -309,7 +303,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		secretHash = hash(secret)
 	}
 	uris, _ := json.Marshal(in.RedirectURIs)
-	if _, err := tx.ExecContext(r.Context(), `INSERT INTO oauth_clients (id, secret_hash, name, redirect_uris, created_ms) VALUES (?, ?, ?, ?, ?)`,
+	if _, err := tx.ExecContext(r.Context(), `INSERT INTO oauth_clients (id, secret_hash, name, redirect_uris, created_ms) VALUES ($1, $2, $3, $4, $5)`,
 		id, secretHash, name, string(uris), now.UnixMilli()); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
@@ -342,7 +336,7 @@ func (s *Server) client(r *http.Request, id string) (client, error) {
 	}
 	var c client
 	var uris string
-	err := s.db.QueryRowContext(r.Context(), `SELECT id, name, redirect_uris, secret_hash FROM oauth_clients WHERE id = ? AND (created_ms > ? OR EXISTS (SELECT 1 FROM oauth_grants WHERE client_id = oauth_clients.id))`, id, s.now().Add(-registrationTTL).UnixMilli()).Scan(&c.ID, &c.Name, &uris, &c.secretHash)
+	err := s.db.QueryRowContext(r.Context(), `SELECT id, name, redirect_uris, secret_hash FROM oauth_clients WHERE id = $1 AND (created_ms > $2 OR EXISTS (SELECT 1 FROM oauth_grants WHERE client_id = oauth_clients.id))`, id, s.now().Add(-registrationTTL).UnixMilli()).Scan(&c.ID, &c.Name, &uris, &c.secretHash)
 	if err != nil {
 		return client{}, errors.New("unknown client_id")
 	}
@@ -418,19 +412,9 @@ func newHumanCode() string {
 
 func (s *Server) gcLocked() {
 	now := s.now()
-	for id, r := range s.reqs {
-		if now.After(r.Expires) {
-			delete(s.reqs, id)
-		}
-	}
 	for id, entry := range s.cimd {
 		if !now.Before(entry.fetched.Add(cimdTTL)) {
 			delete(s.cimd, id)
-		}
-	}
-	for h, c := range s.codes {
-		if now.After(c.expires) {
-			delete(s.codes, h)
 		}
 	}
 }
@@ -491,95 +475,154 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		Created: now, Expires: now.Add(requestTTL), Status: "pending",
 		redirectURI: redirect, state: state, challenge: q.Get("code_challenge"), resource: resource, issuer: iss, csrf: random("", 18),
 	}
-	s.mu.Lock()
-	s.gcLocked()
-	s.reqs[req.ID] = req
-	s.mu.Unlock()
-	s.hub.Poke()
+	if err := s.createRequest(req); err != nil {
+		http.Error(w, "database unavailable", 500)
+		return
+	}
 	// A stable address, so reloading or auto-refreshing never opens another request.
 	http.Redirect(w, r, "/oauth/authorize/continue?request="+req.ID, http.StatusSeeOther)
 }
 
 // approveForm asks for the owner token; it does not refresh, so typing is never interrupted.
 func (s *Server) approveForm(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	req := s.reqs[r.URL.Query().Get("request")]
-	var snapshot Request
-	if req != nil {
-		snapshot = *req
+	snapshot, err := s.request(r.URL.Query().Get("request"))
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		http.Error(w, "database unavailable", 500)
+		return
 	}
-	s.mu.Unlock()
-	if req == nil || snapshot.Status != "pending" || s.now().After(snapshot.Expires) {
+	if err != nil || snapshot.Status != "pending" || s.now().After(snapshot.Expires) {
 		s.continueAuth(w, r)
 		return
 	}
 	s.consentPage(w, r, http.StatusOK, &snapshot, "")
 }
 
-// Pending lists authorizations waiting for the owner.
-func (s *Server) Pending() []Request {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.gcLocked()
-	var out []Request
-	for _, r := range s.reqs {
-		if r.Status == "pending" {
-			out = append(out, *r)
-		}
+func (s *Server) createRequest(r *Request) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
 	}
-	slices.SortFunc(out, func(a, b Request) int { return a.Created.Compare(b.Created) })
-	return out
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM oauth_requests WHERE expires<$1 AND (code_expires IS NULL OR code_expires<$1)`, s.now()); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT INTO oauth_requests (id, human_code, client_id, client_name, redirect_host, localhost,
+ created, expires, status, redirect_uri, state, challenge, resource, issuer, csrf)
+ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`, r.ID, r.Code, r.ClientID, r.ClientName, r.RedirectHost, r.Localhost,
+		r.Created, r.Expires, r.Status, r.redirectURI, r.state, r.challenge, r.resource, r.issuer, r.csrf)
+	if err != nil {
+		return err
+	}
+	return notify(tx)
 }
 
-// Approve lets the request's client act as an agent: an existing one (ID or handle), or a new
-// one called name when agent is empty.
-func (s *Server) Approve(id, agent, name string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	req := s.reqs[id]
-	if req == nil || req.Status != "pending" || s.now().After(req.Expires) {
-		return &hub.Error{Code: "not_found", Message: "no pending connection " + id}
+func notify(tx *sql.Tx) error {
+	if _, err := tx.Exec("UPDATE schema_version SET revision=revision+1"); err != nil {
+		return err
 	}
-	var as hub.Agent
-	var err error
-	if agent == "" {
-		if name == "" {
-			name = req.ClientName
+	return tx.Commit()
+}
+
+const requestQuery = `SELECT id, human_code, client_id, client_name, redirect_host, localhost, created, expires, status,
+redirect_uri,state,challenge,resource,issuer,csrf,COALESCE(nonce,'') FROM oauth_requests`
+
+func scanRequest(row interface{ Scan(...any) error }) (Request, error) {
+	var r Request
+	err := row.Scan(&r.ID, &r.Code, &r.ClientID, &r.ClientName, &r.RedirectHost, &r.Localhost,
+		&r.Created, &r.Expires, &r.Status, &r.redirectURI, &r.state, &r.challenge, &r.resource, &r.issuer, &r.csrf, &r.nonce)
+	return r, err
+}
+
+func (s *Server) request(id string) (Request, error) {
+	return scanRequest(s.db.QueryRow(requestQuery+" WHERE id=$1", id))
+}
+
+func (s *Server) Pending() ([]Request, error) {
+	rows, err := s.db.Query(requestQuery+" WHERE status='pending' AND expires>=$1 ORDER BY created", s.now())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Request
+	for rows.Next() {
+		r, err := scanRequest(rows)
+		if err != nil {
+			return nil, err
 		}
-		as, _, err = s.hub.AddAgent(hub.AgentInput{Name: &name, Kind: "oauth"})
-	} else {
-		as, err = s.hub.Agent(agent)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func closed(id string) error {
+	return &hub.Error{Code: "not_found", Message: "no pending connection " + id}
+}
+
+func (s *Server) Approve(id, agent, name string) error {
+	req, err := s.request(id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return closed(id)
 	}
 	if err != nil {
 		return err
 	}
-	grant := random("gr_", 12)
-	created := s.now().UnixMilli()
-	if err := s.hub.WhileLive(as.ID, func() error {
-		_, err := s.db.Exec(`INSERT INTO oauth_grants (id, client_id, client_name, redirect_host, agent, resource, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			grant, req.ClientID, req.ClientName, req.RedirectHost, as.ID, req.resource, created)
-		return err
-	}); err != nil {
-		if agent == "" {
-			if cleanupErr := s.hub.RemoveAgent(as.ID); cleanupErr != nil && !hub.IsCode(cleanupErr, "not_found") {
-				return errors.Join(err, fmt.Errorf("remove new agent: %w", cleanupErr))
-			}
-		}
-		return err
+	if req.Status != "pending" || s.now().After(req.Expires) {
+		return closed(id)
 	}
-	// The browser may continue long after an approval made in Herdr or the CLI.
-	req.Status, req.grant, req.Expires = "approved", grant, s.now().Add(requestTTL)
-	s.hub.Poke()
-	return nil
+	if name == "" {
+		name = req.ClientName
+	}
+	if agent != "" {
+		if err := s.hub.Sync(context.Background()); err != nil {
+			return err
+		}
+		a, err := s.hub.Agent(agent)
+		if err != nil {
+			return err
+		}
+		agent = a.ID
+	}
+	grant := random("gr_", 12)
+	now := s.now()
+	return s.hub.Grant(agent, name, func(tx *sql.Tx, as string) error {
+		res, err := tx.Exec(`UPDATE oauth_requests SET status='approved',grant_id=$2,nonce=$3,expires=$4
+ WHERE id=$1 AND status='pending' AND expires>=$5`, id, grant, random("", 32), now.Add(requestTTL), now)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return closed(id)
+		}
+		if _, err := tx.Exec(`INSERT INTO oauth_grants(id,client_id,client_name,redirect_host,agent,resource,created_ms)
+ VALUES ($1,$2,$3,$4,$5,$6,$7)`, grant, req.ClientID, req.ClientName, req.RedirectHost, as, req.resource, now.UnixMilli()); err != nil {
+			return err
+		}
+		_, err = tx.Exec("UPDATE schema_version SET revision=revision+1")
+		return err
+	})
 }
 
-// targetLocked returns where the browser goes next, issuing the code on the first approved visit.
-func (s *Server) targetLocked(req *Request) string {
-	if req.Status != "approved" || req.redirect != "" {
-		return req.redirect
+func (s *Server) target(id string) (string, error) {
+	req, err := s.request(id)
+	if err != nil {
+		return "", err
 	}
-	code := random("rac_", 24)
-	s.codes[hash(code)] = &authCode{grant: req.grant, clientID: req.ClientID, redirectURI: req.redirectURI, challenge: req.challenge, resource: req.resource, expires: s.now().Add(codeTTL)}
+	if s.now().After(req.Expires) {
+		return "", nil
+	}
+	if req.Status == "denied" {
+		return errorRedirect(req.redirectURI, req.state, req.issuer, "access_denied", "the owner declined"), nil
+	}
+	if req.Status != "approved" {
+		return "", nil
+	}
+	// A repeated redirect reproduces the same code without storing it or extending its lifetime.
+	mac := hmac.New(sha256.New, []byte(s.cfg.OwnerToken))
+	fmt.Fprintf(mac, "heimdall/oauth/authorization-code/v1/%s/%s", id, req.nonce)
+	code := "rac_" + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:24])
+	if _, err := s.db.Exec(`UPDATE oauth_requests SET code_hash=$2,code_expires=$3 WHERE id=$1 AND code_hash IS NULL`, id, hash(code), s.now().Add(codeTTL)); err != nil {
+		return "", err
+	}
 	u, _ := url.Parse(req.redirectURI)
 	q := u.Query()
 	q.Set("code", code)
@@ -588,21 +631,34 @@ func (s *Server) targetLocked(req *Request) string {
 	}
 	q.Set("iss", req.issuer)
 	u.RawQuery = q.Encode()
-	req.redirect = u.String()
-	return req.redirect
+	return u.String(), nil
 }
 
 func (s *Server) Deny(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	req := s.reqs[id]
-	if req == nil || req.Status != "pending" {
-		return &hub.Error{Code: "not_found", Message: "no pending connection " + id}
+	_, err := s.reject(id, 0)
+	return err
+}
+
+func (s *Server) reject(id string, limit int) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
 	}
-	req.Status = "denied"
-	req.redirect = errorRedirect(req.redirectURI, req.state, req.issuer, "access_denied", "the owner declined")
-	s.hub.Poke()
-	return nil
+	defer tx.Rollback()
+	var denied bool
+	err = tx.QueryRow(`UPDATE oauth_requests SET attempts=attempts+1,
+ status=CASE WHEN attempts+1 >= $2 THEN 'denied' ELSE status END
+ WHERE id=$1 AND status='pending' RETURNING status='denied'`, id, limit).Scan(&denied)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, closed(id)
+	}
+	if err != nil {
+		return false, err
+	}
+	if denied {
+		return true, notify(tx)
+	}
+	return false, tx.Commit()
 }
 
 func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
@@ -612,14 +668,12 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PostForm.Get("request")
-	s.mu.Lock()
-	req := s.reqs[id]
-	var snapshot Request
-	if req != nil {
-		snapshot = *req
+	snapshot, err := s.request(id)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		http.Error(w, "database unavailable", 500)
+		return
 	}
-	s.mu.Unlock()
-	if req == nil || subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(snapshot.csrf)) != 1 {
+	if err != nil || subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(snapshot.csrf)) != 1 {
 		s.page(w, http.StatusBadRequest, pageData{Title: "Cannot connect", Error: "This request has expired. Start a new connection from your app."})
 		return
 	}
@@ -628,17 +682,20 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.PostForm.Get("action") == "deny" {
-		_ = s.Deny(id)
+		if err := s.Deny(id); err != nil && !hub.IsCode(err, "not_found") {
+			http.Error(w, "database unavailable", 500)
+			return
+		}
 		s.redirectFor(w, r, id)
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(r.PostForm.Get("owner_token")), []byte(s.cfg.OwnerToken)) != 1 || s.cfg.OwnerToken == "" {
-		s.mu.Lock()
-		req.attempts++
-		tooMany := req.attempts >= maxAttempts
-		s.mu.Unlock()
-		if tooMany {
-			_ = s.Deny(id)
+		tooMany, err := s.reject(id, maxAttempts)
+		if err != nil && !hub.IsCode(err, "not_found") {
+			http.Error(w, "database unavailable", 500)
+			return
+		}
+		if tooMany || err != nil {
 			s.redirectFor(w, r, id)
 			return
 		}
@@ -657,13 +714,11 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) redirectFor(w http.ResponseWriter, r *http.Request, id string) {
-	s.mu.Lock()
-	req := s.reqs[id]
-	target := ""
-	if req != nil && !s.now().After(req.Expires) {
-		target = s.targetLocked(req)
+	target, err := s.target(id)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		http.Error(w, "database unavailable", 500)
+		return
 	}
-	s.mu.Unlock()
 	if target == "" {
 		s.page(w, http.StatusBadRequest, pageData{Title: "Cannot connect", Error: "This request has expired. Start a new connection from your app."})
 		return
@@ -677,15 +732,13 @@ func (s *Server) continueAuth(w http.ResponseWriter, r *http.Request) {
 	if id == "" {
 		id = r.PostFormValue("request")
 	}
-	s.mu.Lock()
-	req := s.reqs[id]
-	var snapshot Request
-	if req != nil {
-		snapshot = *req
+	snapshot, err := s.request(id)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		http.Error(w, "database unavailable", 500)
+		return
 	}
-	s.mu.Unlock()
 	switch {
-	case req == nil || s.now().After(snapshot.Expires):
+	case err != nil || s.now().After(snapshot.Expires):
 		s.page(w, http.StatusBadRequest, pageData{Title: "Cannot connect", Error: "This request has expired. Start a new connection from your app."})
 	case snapshot.Status == "pending":
 		s.page(w, http.StatusOK, pageData{Title: "Review connection", Request: &snapshot, CSRF: snapshot.csrf, Waiting: true})
@@ -721,30 +774,44 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
 		return
 	}
+	tx, err := store.Begin(r.Context(), s.db)
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": "server_error"})
+		return
+	}
+	defer tx.Rollback()
 	var grant string
 	var terr *tokenError
 	switch f.Get("grant_type") {
 	case "authorization_code":
-		grant, terr = s.exchangeCode(r, c, f)
+		grant, terr = s.exchangeCode(tx, c, f)
 	case "refresh_token":
-		grant, terr = s.refresh(r, c, f)
+		grant, terr = s.refresh(tx, c, f)
 	default:
 		terr = &tokenError{status: http.StatusBadRequest, code: "unsupported_grant_type"}
 	}
 	if terr != nil {
 		if terr.revokeGrant != "" {
-			s.Revoke(terr.revokeGrant)
+			_, err = tx.Exec("UPDATE oauth_grants SET revoked_ms=$1 WHERE id=$2 AND revoked_ms IS NULL", s.now().UnixMilli(), terr.revokeGrant)
+		}
+		if err != nil || tx.Commit() != nil {
+			writeJSON(w, 500, map[string]string{"error": "server_error"})
+			return
 		}
 		writeJSON(w, terr.status, map[string]string{"error": terr.code, "error_description": terr.desc})
 		return
 	}
 	access, refreshTok := random("rat_", 32), random("rrt_", 32)
 	now := s.now()
-	_, err1 := s.db.Exec(`INSERT INTO oauth_tokens (hash, grant_id, kind, expires_ms) VALUES (?, ?, 'access', ?)`, hash(access), grant, now.Add(accessTTL).UnixMilli())
-	_, err2 := s.db.Exec(`INSERT INTO oauth_tokens (hash, grant_id, kind, expires_ms) VALUES (?, ?, 'refresh', ?)`, hash(refreshTok), grant, now.Add(refreshTTL).UnixMilli())
+	_, err1 := tx.Exec(`INSERT INTO oauth_tokens (hash, grant_id, kind, expires_ms) VALUES ($1, $2, 'access', $3)`, hash(access), grant, now.Add(accessTTL).UnixMilli())
+	_, err2 := tx.Exec(`INSERT INTO oauth_tokens (hash, grant_id, kind, expires_ms) VALUES ($1, $2, 'refresh', $3)`, hash(refreshTok), grant, now.Add(refreshTTL).UnixMilli())
 	if err := errors.Join(err1, err2); err != nil {
 		s.log.Error("store tokens", "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		writeJSON(w, 500, map[string]string{"error": "server_error"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -754,51 +821,56 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 
 var verifierPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
 
-func (s *Server) exchangeCode(r *http.Request, c client, f url.Values) (string, *tokenError) {
+func (s *Server) exchangeCode(tx *sql.Tx, c client, f url.Values) (string, *tokenError) {
 	h := hash(f.Get("code"))
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	invalid := &tokenError{status: http.StatusBadRequest, code: "invalid_grant", desc: "the code is invalid, expired or used"}
-	if _, err := s.db.ExecContext(r.Context(), `DELETE FROM oauth_spent_codes WHERE expires_ms <= ?`, s.now().UnixMilli()); err != nil {
-		return "", &tokenError{status: http.StatusInternalServerError, code: "server_error"}
+	invalid := &tokenError{status: 400, code: "invalid_grant", desc: "the code is invalid, expired or used"}
+	failure := &tokenError{status: 500, code: "server_error"}
+	now := s.now()
+	if _, err := tx.Exec(`DELETE FROM oauth_spent_codes WHERE expires_ms <= $1`, now.UnixMilli()); err != nil {
+		return "", failure
 	}
-	code := s.codes[h]
-	if code == nil {
-		var grant string
-		err := s.db.QueryRowContext(r.Context(), `SELECT grant_id FROM oauth_spent_codes WHERE hash = ?`, h).Scan(&grant)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return "", &tokenError{status: http.StatusInternalServerError, code: "server_error"}
-		}
+	var grant, clientID, redirectURI, challenge, resource string
+	err := tx.QueryRow("SELECT grant_id FROM oauth_spent_codes WHERE hash=$1", h).Scan(&grant)
+	if err == nil {
 		invalid.revokeGrant = grant
 		return "", invalid
 	}
-	// Retain replay evidence for the lifetime of the refresh token issued from this code.
-	if _, err := s.db.ExecContext(r.Context(), `INSERT INTO oauth_spent_codes (hash, grant_id, expires_ms) VALUES (?, ?, ?)`, h, code.grant, s.now().Add(refreshTTL).UnixMilli()); err != nil {
-		return "", &tokenError{status: http.StatusInternalServerError, code: "server_error"}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", failure
 	}
-	delete(s.codes, h)
-	if s.now().After(code.expires) || code.clientID != c.ID {
+	err = tx.QueryRow(`SELECT grant_id,client_id,redirect_uri,challenge,resource FROM oauth_requests
+ WHERE code_hash=$1 AND code_expires>=$2`, h, now).Scan(&grant, &clientID, &redirectURI, &challenge, &resource)
+	if errors.Is(err, sql.ErrNoRows) {
 		return "", invalid
 	}
-	if ru := f.Get("redirect_uri"); ru != "" && ru != code.redirectURI {
+	if err != nil {
+		return "", failure
+	}
+	if _, err := tx.Exec("INSERT INTO oauth_spent_codes VALUES ($1,$2,$3)", h, grant, now.Add(refreshTTL).UnixMilli()); err != nil {
+		return "", failure
+	}
+	if clientID != c.ID {
+		return "", invalid
+	}
+	if ru := f.Get("redirect_uri"); ru != "" && ru != redirectURI {
 		return "", &tokenError{status: http.StatusBadRequest, code: "invalid_grant", desc: "redirect_uri does not match"}
 	}
 	v := f.Get("code_verifier")
 	sum := sha256.Sum256([]byte(v))
-	if !verifierPattern.MatchString(v) || base64.RawURLEncoding.EncodeToString(sum[:]) != code.challenge {
+	if !verifierPattern.MatchString(v) || base64.RawURLEncoding.EncodeToString(sum[:]) != challenge {
 		return "", &tokenError{status: http.StatusBadRequest, code: "invalid_grant", desc: "code_verifier does not match"}
 	}
-	if res := strings.TrimRight(f.Get("resource"), "/"); res != "" && res != code.resource && res+"/mcp" != code.resource {
+	if res := strings.TrimRight(f.Get("resource"), "/"); res != "" && res != resource && res+"/mcp" != resource {
 		return "", &tokenError{status: http.StatusBadRequest, code: "invalid_target"}
 	}
-	return code.grant, nil
+	return grant, nil
 }
 
-func (s *Server) refresh(r *http.Request, c client, f url.Values) (string, *tokenError) {
+func (s *Server) refresh(tx *sql.Tx, c client, f url.Values) (string, *tokenError) {
 	var grant, clientID string
 	var expires int64
 	var used, revoked sql.NullInt64
-	err := s.db.QueryRowContext(r.Context(), `SELECT t.grant_id, g.client_id, t.expires_ms, t.used_ms, g.revoked_ms FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id WHERE t.hash = ? AND t.kind = 'refresh'`,
+	err := tx.QueryRow(`SELECT t.grant_id, g.client_id, t.expires_ms, t.used_ms, g.revoked_ms FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id WHERE t.hash = $1 AND t.kind = 'refresh'`,
 		hash(f.Get("refresh_token"))).Scan(&grant, &clientID, &expires, &used, &revoked)
 	invalid := &tokenError{status: http.StatusBadRequest, code: "invalid_grant", desc: "the refresh token is invalid, expired or used"}
 	switch {
@@ -811,8 +883,11 @@ func (s *Server) refresh(r *http.Request, c client, f url.Values) (string, *toke
 	case s.now().UnixMilli() >= expires:
 		return "", invalid
 	}
-	res, err := s.db.Exec(`UPDATE oauth_tokens SET used_ms = ? WHERE hash = ? AND used_ms IS NULL`, s.now().UnixMilli(), hash(f.Get("refresh_token")))
-	if n, _ := res.RowsAffected(); err != nil || n != 1 {
+	res, err := tx.Exec(`UPDATE oauth_tokens SET used_ms = $1 WHERE hash = $2 AND used_ms IS NULL`, s.now().UnixMilli(), hash(f.Get("refresh_token")))
+	if err != nil {
+		return "", invalid
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
 		invalid.revokeGrant = grant
 		return "", invalid
 	}
@@ -857,7 +932,7 @@ func (s *Server) Grants() ([]Grant, error) {
 
 // Revoke ends a grant: its access and refresh tokens stop working at once.
 func (s *Server) Revoke(id string) bool {
-	res, err := s.db.Exec(`UPDATE oauth_grants SET revoked_ms = ? WHERE id = ? AND revoked_ms IS NULL`, s.now().UnixMilli(), id)
+	res, err := s.db.Exec(`UPDATE oauth_grants SET revoked_ms = $1 WHERE id = $2 AND revoked_ms IS NULL`, s.now().UnixMilli(), id)
 	if err != nil {
 		s.log.Error("revoke grant", "err", err)
 		return false

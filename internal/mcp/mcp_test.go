@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -16,17 +15,18 @@ import (
 	"github.com/progamesigner/heimdall/internal/mcp"
 	"github.com/progamesigner/heimdall/internal/oauth"
 	"github.com/progamesigner/heimdall/internal/store"
+	"github.com/progamesigner/heimdall/internal/testpg"
 )
 
 func newHandler(t *testing.T) (*mcp.Handler, string) {
 	t.Helper()
-	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "heimdall.db"))
+	st, err := store.Open(context.Background(), testpg.URL(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h, err := hub.New(context.Background(), st, log)
+	h, err := hub.New(context.Background(), st)
 	if err != nil {
 		t.Fatal(err)
 	}

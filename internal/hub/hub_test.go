@@ -2,10 +2,9 @@ package hub_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
-	"io"
-	"log/slog"
-	"path/filepath"
+
 	"slices"
 	"strings"
 	"sync"
@@ -14,35 +13,36 @@ import (
 
 	"github.com/progamesigner/heimdall/internal/hub"
 	"github.com/progamesigner/heimdall/internal/store"
+	"github.com/progamesigner/heimdall/internal/testpg"
 )
 
 type fixture struct {
 	*hub.Hub
 	t     *testing.T
 	store *store.Store
-	path  string
+	dsn   string
 }
 
-func open(t *testing.T, path string) *fixture {
+func open(t *testing.T, dsn string) *fixture {
 	t.Helper()
-	st, err := store.Open(context.Background(), path)
+	st, err := store.Open(context.Background(), dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	h, err := hub.New(context.Background(), st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h, err := hub.New(context.Background(), st)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &fixture{Hub: h, t: t, store: st, path: path}
+	return &fixture{Hub: h, t: t, store: st, dsn: dsn}
 }
 
-func newHub(t *testing.T) *fixture { return open(t, filepath.Join(t.TempDir(), "heimdall.db")) }
+func newHub(t *testing.T) *fixture { return open(t, testpg.URL(t)) }
 
 func (f *fixture) restart() *fixture {
 	f.t.Helper()
 	_ = f.store.Close()
-	return open(f.t, f.path)
+	return open(f.t, f.dsn)
 }
 
 // add creates an agent whose handle is its name.
@@ -675,7 +675,7 @@ func TestRemovedAgentLeavesNothingToItsNamesake(t *testing.T) {
 	expect(t, "removed agent writes", err, "not_found")
 	_, err = h.Inbox(old.ID, nil, 1)
 	expect(t, "removed agent reads", err, "not_found")
-	expect(t, "side effects for a removed agent", h.WhileLive(old.ID, func() error { t.Error("ran"); return nil }), "not_found")
+	expect(t, "side effects for a removed agent", h.WhileLive(old.ID, func(*sql.Tx) error { t.Error("ran"); return nil }), "not_found")
 	if _, ok := h.Authenticate(token); ok {
 		t.Fatal("old token works")
 	}
@@ -710,9 +710,11 @@ func TestRemovalFailsUnfinishedWork(t *testing.T) {
 	}
 	expect(t, "ask to cancel", update(a, waiting, "cancelled"), "")
 	before := len(h.items(a))
-	var heard []hub.Note
-	h.On(func(n hub.Note) { heard = append(heard, n) })
-
+	for _, id := range []string{a, b, c} {
+		if _, err := h.DB().Exec(`INSERT INTO event_subs VALUES ($1,$1,'inbox.message','url','secret',$2)`, id, time.Now().Add(time.Hour).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	expect(t, "remove", h.RemoveAgent(b), "")
 	seq := h.Seq()
 	expect(t, "remove again", h.RemoveAgent(b), "not_found")
@@ -721,10 +723,10 @@ func TestRemovalFailsUnfinishedWork(t *testing.T) {
 	if h.Seq() != seq {
 		t.Fatal("a refused command was recorded")
 	}
-	if len(heard) != 2 || heard[0].Recipient != a || heard[1].Recipient != a {
-		t.Fatalf("listeners heard %+v", heard)
+	var total, delegator int
+	if err := h.DB().QueryRow("SELECT count(*),count(*) FILTER (WHERE sub=$1) FROM deliveries", a).Scan(&total, &delegator); err != nil || total != 2 || delegator != 2 {
+		t.Fatalf("deliveries=%d for delegator=%d err=%v", total, delegator, err)
 	}
-
 	check := func() {
 		t.Helper()
 		for id, want := range map[string]string{queued: "failed", waiting: "failed", done: "completed", owned: "failed", given: "queued"} {
@@ -809,7 +811,7 @@ func TestRemovalIsAtomic(t *testing.T) {
 	a, b := h.add("a"), h.add("b")
 	h.allow(a, b, hub.CanAssign)
 	id := h.assign(a, b)
-	if _, err := h.store.DB().Exec(`CREATE TRIGGER full BEFORE INSERT ON events WHEN NEW.type = 'assignment.updated' BEGIN SELECT RAISE(ABORT, 'disk full'); END`); err != nil {
+	if _, err := h.store.DB().Exec(`ALTER TABLE events ADD CHECK (type <> 'assignment.updated')`); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.RemoveAgent(b); err == nil {
@@ -985,7 +987,7 @@ func (f *fixture) assignOnce(to string) string { return f.assign(hub.Owner, to) 
 func TestReadsDoNotWaitForACommit(t *testing.T) {
 	h := newHub(t)
 	a := h.add("a")
-	tx, err := h.store.DB().Begin() // holds the only connection, like a commit stuck on fsync
+	tx, err := store.Begin(t.Context(), h.store.DB())
 	if err != nil {
 		t.Fatal(err)
 	}

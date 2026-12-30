@@ -4,16 +4,11 @@ package server
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/base64"
 	"errors"
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/progamesigner/heimdall/internal/events"
@@ -26,12 +21,12 @@ import (
 )
 
 type Config struct {
-	Version    string
-	DataDir    string
-	PublicAddr string // MCP and OAuth
-	OwnerAddr  string
-	PublicURL  string // OAuth issuer; empty: taken from each request
-	OwnerToken string // empty: read or created in DataDir
+	Version     string
+	DatabaseURL string
+	PublicAddr  string // MCP and OAuth
+	OwnerAddr   string
+	PublicURL   string // OAuth issuer; empty: taken from each request
+	OwnerToken  string
 	// AllowInsecure permits http and private addresses for callbacks and client metadata. Tests only.
 	AllowInsecure bool
 	Wake          wake.Options
@@ -48,62 +43,29 @@ type Server struct {
 	PublicURL  string // where the public listener is, e.g. http://127.0.0.1:7841
 	OwnerURL   string
 	store      *store.Store
-	lock       *os.File
+	cancel     context.CancelFunc
+	done       chan struct{}
 	public     *http.Server
 	owner      *http.Server
-}
-
-// OwnerToken reads the owner token from dataDir, creating it on first use.
-func OwnerToken(dataDir string) (string, error) {
-	path := filepath.Join(dataDir, "owner-token")
-	if raw, err := os.ReadFile(path); err == nil {
-		return strings.TrimSpace(string(raw)), nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return "", err
-	}
-	b := make([]byte, 24)
-	_, _ = rand.Read(b)
-	token := "ho_" + base64.RawURLEncoding.EncodeToString(b)
-	return token, os.WriteFile(path, []byte(token+"\n"), 0o600)
 }
 
 func Start(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
-		return nil, err
-	}
-	lock, err := store.LockDataDir(cfg.DataDir)
-	if err != nil {
-		return nil, err
-	}
-	started := false
-	defer func() {
-		if !started {
-			_ = lock.Close()
-		}
-	}()
 	if cfg.OwnerToken == "" {
-		t, err := OwnerToken(cfg.DataDir)
-		if err != nil {
-			return nil, err
-		}
-		cfg.OwnerToken = t
+		return nil, errors.New("HEIMDALL_OWNER_TOKEN is required")
 	}
-	st, err := store.Open(ctx, filepath.Join(cfg.DataDir, "heimdall.db"))
+	st, err := store.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return nil, err
 	}
-	h, err := hub.New(ctx, st, cfg.Log)
+	h, err := hub.New(ctx, st)
 	if err != nil {
 		_ = st.Close()
 		return nil, err
 	}
-	s := &Server{Hub: h, store: st, lock: lock, OwnerToken: cfg.OwnerToken}
+	s := &Server{Hub: h, store: st, OwnerToken: cfg.OwnerToken}
 	s.Events = events.New(h, st.DB(), cfg.Log, events.Options{AllowInsecure: cfg.AllowInsecure, Backoff: cfg.EventsBackoff})
 	cfg.Wake.AllowInsecure = cfg.AllowInsecure
 	handler := &mcp.Handler{Version: cfg.Version, Hub: h, Events: s.Events, Log: cfg.Log}
@@ -134,9 +96,28 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	s.public = &http.Server{Handler: pub, ReadHeaderTimeout: 10 * time.Second}
 	s.owner = &http.Server{Handler: own, ReadHeaderTimeout: 10 * time.Second}
 	s.Waker = wake.New(h, cfg.Log, cfg.Wake)
+	s.Events.Start()
+	polling, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	s.done = make(chan struct{})
+	go func() {
+		defer close(s.done)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-polling.Done():
+				return
+			case <-ticker.C:
+				if err := h.Sync(polling); err != nil && polling.Err() == nil {
+					cfg.Log.Error("sync hub", "err", err)
+				}
+			}
+		}
+	}()
 	go func() { _ = s.public.Serve(pl) }()
 	go func() { _ = s.owner.Serve(ol) }()
-	started = true
+
 	return s, nil
 }
 
@@ -145,13 +126,15 @@ func (s *Server) DB() *sql.DB { return s.store.DB() }
 
 // Close stops listening, lets deliveries and wakes finish, then closes the database.
 func (s *Server) Close() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = s.public.Shutdown(ctx)
-	_ = s.owner.Shutdown(ctx)
+	s.cancel()
+	s.Waker.StopClaiming()
+	s.Events.Stop()
+	done := make(chan struct{})
+	go func() { defer close(done); _ = s.public.Shutdown(context.Background()) }()
+	_ = s.owner.Shutdown(context.Background())
+	<-done
+	<-s.done
 	s.Waker.Stop()
-	s.Events.Settle()
-	err := s.store.Close()
-	_ = s.lock.Close()
-	return err
+	s.Events.Wait()
+	return s.store.Close()
 }

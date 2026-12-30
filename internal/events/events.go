@@ -17,7 +17,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
+
 	"time"
 
 	"github.com/progamesigner/heimdall/internal/hub"
@@ -54,14 +54,6 @@ var eventTypes = []map[string]any{{
 	},
 }}
 
-// Delivery records one POST attempt; tests and the owner read it.
-type Delivery struct {
-	SubID     string
-	WebhookID string
-	Attempt   int
-	Status    int
-}
-
 type sub struct {
 	id, agent, name, url, secret string
 }
@@ -80,8 +72,6 @@ type Events struct {
 	opts   Options
 	client *http.Client
 	wg     inflight.Group
-	mu     sync.Mutex
-	log_   []Delivery
 }
 
 func New(h *hub.Hub, db *sql.DB, log *slog.Logger, opts Options) *Events {
@@ -92,18 +82,14 @@ func New(h *hub.Hub, db *sql.DB, log *slog.Logger, opts Options) *Events {
 	if ev.opts.Backoff == nil {
 		ev.opts.Backoff = func(n int) time.Duration { return 250 * time.Millisecond << n }
 	}
-	h.On(ev.onNote)
+
 	return ev
 }
 
-func (ev *Events) Deliveries() []Delivery {
-	ev.mu.Lock()
-	defer ev.mu.Unlock()
-	return append([]Delivery(nil), ev.log_...)
-}
-
-// Settle waits for deliveries already started (tests and shutdown).
-func (ev *Events) Settle() { ev.wg.Wait() }
+func (ev *Events) Start()  { ev.wg.Start(ev.log, ev.claim) }
+func (ev *Events) Stop()   { ev.wg.Stop() }
+func (ev *Events) Wait()   { ev.wg.Wait() }
+func (ev *Events) Settle() { inflight.Idle(ev.db, "deliveries") }
 
 func (ev *Events) List() map[string]any { return map[string]any{"events": eventTypes} }
 
@@ -211,7 +197,7 @@ func (ev *Events) Subscribe(ctx context.Context, agent string, p Params) (map[st
 	}
 	s := sub{id: subID(agent, d.URL, p.Name, p.Arguments), agent: agent, name: p.Name, url: d.URL, secret: d.Secret}
 	var one int
-	err := ev.db.QueryRowContext(ctx, `SELECT 1 FROM verified_callbacks WHERE agent = ? AND url = ?`, agent, d.URL).Scan(&one)
+	err := ev.db.QueryRowContext(ctx, `SELECT 1 FROM verified_callbacks WHERE agent = $1 AND url = $2`, agent, d.URL).Scan(&one)
 	needsVerification := errors.Is(err, sql.ErrNoRows)
 	if needsVerification {
 		if err := ev.verify(ctx, s); err != nil {
@@ -225,13 +211,13 @@ func (ev *Events) Subscribe(ctx context.Context, agent string, p Params) (map[st
 		ttl = min(max(time.Duration(*p.TTLMs)*time.Millisecond, minTTL), maxTTL)
 	}
 	expires := time.Now().Add(ttl).UTC().Truncate(time.Millisecond)
-	if err := ev.hub.WhileLive(agent, func() error {
+	if err := ev.hub.WhileLive(agent, func(tx *sql.Tx) error {
 		if needsVerification {
-			if _, err := ev.db.ExecContext(ctx, `INSERT OR REPLACE INTO verified_callbacks (agent, url, at_ms) VALUES (?, ?, ?)`, agent, d.URL, time.Now().UnixMilli()); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO verified_callbacks (agent, url, at_ms) VALUES ($1, $2, $3) ON CONFLICT (agent, url) DO UPDATE SET at_ms = excluded.at_ms`, agent, d.URL, time.Now().UnixMilli()); err != nil {
 				return err
 			}
 		}
-		_, err := ev.db.ExecContext(ctx, `INSERT OR REPLACE INTO event_subs (id, agent, name, url, secret, expires_ms) VALUES (?, ?, ?, ?, ?, ?)`,
+		_, err := tx.ExecContext(ctx, `INSERT INTO event_subs (id, agent, name, url, secret, expires_ms) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO UPDATE SET secret = excluded.secret, expires_ms = excluded.expires_ms`,
 			s.id, agent, s.name, s.url, s.secret, expires.UnixMilli())
 		return err
 	}); err != nil {
@@ -246,7 +232,7 @@ func (ev *Events) verify(ctx context.Context, s sub) error {
 	challenge := hex.EncodeToString(b)
 	id := make([]byte, 8)
 	_, _ = rand.Read(id)
-	status, body := ev.post(ctx, s, "msg_verification_"+hex.EncodeToString(id), map[string]string{"type": "verification", "challenge": challenge}, 1)
+	status, body := ev.post(ctx, s, "msg_verification_"+hex.EncodeToString(id), map[string]string{"type": "verification", "challenge": challenge})
 	var echo struct {
 		Challenge string `json:"challenge"`
 	}
@@ -265,89 +251,103 @@ func (ev *Events) Unsubscribe(ctx context.Context, agent string, p Params) (map[
 	if err := checkName(p.Name); err != nil {
 		return nil, err
 	}
-	_, err := ev.db.ExecContext(ctx, `DELETE FROM event_subs WHERE agent = ? AND name = ? AND url = ?`, agent, p.Name, p.Delivery.URL)
+	_, err := ev.db.ExecContext(ctx, `DELETE FROM event_subs WHERE agent = $1 AND name = $2 AND url = $3`, agent, p.Name, p.Delivery.URL)
 	return map[string]any{}, err
 }
 
 // Subscribers reads all active subscriptions at the same instant for the owner view.
-func (ev *Events) Subscribers(now time.Time) map[string]bool {
-	rows, err := ev.db.Query("SELECT DISTINCT agent FROM event_subs WHERE expires_ms > ?", now.UnixMilli())
+func (ev *Events) Subscribers(now time.Time) (map[string]bool, error) {
+	rows, err := ev.db.Query("SELECT DISTINCT agent FROM event_subs WHERE expires_ms > $1", now.UnixMilli())
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 	active := map[string]bool{}
 	for rows.Next() {
 		var id string
-		if rows.Scan(&id) == nil {
-			active[id] = true
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
 		}
+		active[id] = true
 	}
-	return active
+	return active, rows.Err()
 }
 
 // Subscribed reports whether the agent has a live subscription.
 func (ev *Events) Subscribed(agent string) bool {
 	var n int
-	_ = ev.db.QueryRow(`SELECT COUNT(*) FROM event_subs WHERE agent = ? AND expires_ms > ?`, agent, time.Now().UnixMilli()).Scan(&n)
+	_ = ev.db.QueryRow(`SELECT COUNT(*) FROM event_subs WHERE agent = $1 AND expires_ms > $2`, agent, time.Now().UnixMilli()).Scan(&n)
 	return n > 0
 }
 
-func (ev *Events) onNote(n hub.Note) {
-	rows, err := ev.db.Query(`SELECT id, name, url, secret FROM event_subs WHERE agent = ? AND name = ? AND expires_ms > ?`, n.Recipient, EventName, time.Now().UnixMilli())
+func (ev *Events) claim() (func() error, error) {
+	var s sub
+	var seq int64
+	var lease time.Time
+	var attempt int
+	err := ev.db.QueryRow(`WITH job AS (
+ SELECT sub,seq FROM deliveries WHERE lease IS NULL OR lease<=now()
+ ORDER BY seq LIMIT 1 FOR UPDATE SKIP LOCKED)
+ UPDATE deliveries d SET lease=clock_timestamp()+interval '1 minute'
+ FROM job j,event_subs s WHERE d.sub=j.sub AND d.seq=j.seq AND s.id=d.sub
+ RETURNING s.id,s.agent,s.name,s.url,s.secret,d.seq,d.lease,d.attempt`).Scan(&s.id, &s.agent, &s.name, &s.url, &s.secret, &seq, &lease, &attempt)
 	if err != nil {
-		ev.log.Error("load subscriptions", "err", err)
-		return
+		return nil, err
 	}
-	var subs []sub
-	for rows.Next() {
-		s := sub{agent: n.Recipient}
-		if err := rows.Scan(&s.id, &s.name, &s.url, &s.secret); err == nil {
-			subs = append(subs, s)
+	return func() error {
+		if err := ev.hub.Sync(context.Background()); err != nil {
+			return err
 		}
-	}
-	_ = rows.Close()
-	occ := Occurrence(n.Item)
-	for _, s := range subs {
-		ev.wg.Add()
-		go func() {
-			defer ev.wg.Done()
-			status, _ := ev.post(context.Background(), s, occ["eventId"].(string), occ, 4)
-			ev.hub.RecordWake(s.agent, "mcp_events", status >= 200 && status < 300, "HTTP "+strconv.Itoa(status))
-			if status == http.StatusGone {
-				_, _ = ev.db.Exec(`DELETE FROM event_subs WHERE id = ?`, s.id)
+		cursor := seq - 1
+		page, err := ev.hub.Inbox(s.agent, &cursor, 1)
+		if err != nil && !hub.IsCode(err, "not_found") {
+			return err
+		}
+		if len(page.Items) == 0 || page.Items[0].Seq != seq {
+			return sql.ErrNoRows
+		}
+		occ := Occurrence(page.Items[0])
+		status, _ := ev.post(context.Background(), s, occ["eventId"].(string), occ)
+		ok := status >= 200 && status < 300
+		if !ok && status != http.StatusGone && status != http.StatusRequestEntityTooLarge && attempt < 4 {
+			_, err = ev.db.Exec(`UPDATE deliveries SET attempt=attempt+1,lease=clock_timestamp()+$4 * interval '1 microsecond'
+ WHERE sub=$1 AND seq=$2 AND lease=$3`, s.id, seq, lease, ev.opts.Backoff(attempt).Microseconds())
+			return err
+		}
+		return ev.hub.RecordWake(s.agent, "mcp_events", ok, "HTTP "+strconv.Itoa(status), func(tx *sql.Tx) error {
+			res, err := tx.Exec("DELETE FROM deliveries WHERE sub=$1 AND seq=$2 AND lease=$3", s.id, seq, lease)
+			if err != nil {
+				return err
 			}
-		}()
-	}
+			if n, _ := res.RowsAffected(); n == 0 {
+				return sql.ErrNoRows
+			}
+			if status == http.StatusGone {
+				_, err = tx.Exec("DELETE FROM event_subs WHERE id=$1", s.id)
+			}
+			return err
+		})
+	}, nil
 }
 
-// post delivers with retries; 2xx, 410 and 413 end it. A status of -1 means no response.
-func (ev *Events) post(ctx context.Context, s sub, webhookID string, payload any, attempts int) (int, []byte) {
+func (ev *Events) post(ctx context.Context, s sub, webhookID string, payload any) (int, []byte) {
 	body, _ := json.Marshal(payload)
 	if len(body) > maxBody {
 		return http.StatusRequestEntityTooLarge, nil
 	}
-	for attempt := 1; ; attempt++ {
-		status, resp := -1, []byte(nil)
-		headers, err := webhooks.Sign(s.secret, webhookID, body, time.Now())
-		if err == nil {
-			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, s.url, bytes.NewReader(body))
-			req.Header = headers
-			req.Header.Set("content-type", "application/json")
-			req.Header.Set("x-mcp-subscription-id", s.id)
-			if res, err := ev.client.Do(req); err == nil {
-				resp, _ = io.ReadAll(io.LimitReader(res.Body, 64*1024))
-				_ = res.Body.Close()
-				status = res.StatusCode
-			}
+
+	status, resp := -1, []byte(nil)
+	headers, err := webhooks.Sign(s.secret, webhookID, body, time.Now())
+	if err == nil {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, s.url, bytes.NewReader(body))
+		req.Header = headers
+		req.Header.Set("content-type", "application/json")
+		req.Header.Set("x-mcp-subscription-id", s.id)
+		if res, err := ev.client.Do(req); err == nil {
+			resp, _ = io.ReadAll(io.LimitReader(res.Body, 64*1024))
+			_ = res.Body.Close()
+			status = res.StatusCode
 		}
-		ev.mu.Lock()
-		ev.log_ = append(ev.log_, Delivery{SubID: s.id, WebhookID: webhookID, Attempt: attempt, Status: status})
-		ev.mu.Unlock()
-		done := (status >= 200 && status < 300) || status == http.StatusGone || status == http.StatusRequestEntityTooLarge
-		if done || attempt >= attempts {
-			return status, resp
-		}
-		time.Sleep(ev.opts.Backoff(attempt))
 	}
+	return status, resp
 }
