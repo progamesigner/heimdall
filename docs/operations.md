@@ -52,4 +52,6 @@ go test -race ./...
 
 Roll out the build with migration 002 first. It keeps schema version 1 and exposes the old names through writable views. Both builds can read and write the same grants and tokens. You can roll back to v0.2.0 while these views exist. Keep the public URL and owner token unchanged.
 
+Wait until every v0.2.0 process has exited before rolling out migration 003. It drops the compatibility views and columns and sets schema version 2. The migration 002 build works with either version. Roll back to that build if needed. A v0.2.0 process will refuse to start on version 2.
+
 The tool names from before the nine-tool core, such as `task_get` and `task_update`, have no aliases. Clients that used them get `unknown tool` and must refresh their tools. The Huginn and Muninn bridge is gone too, and its `HEIMDALL_BRIDGE`, `HEIMDALL_HUGINN_TOKEN`, `HEIMDALL_DISPATCH_TOKEN` and `HEIMDALL_MUNINN_TOKEN` settings are ignored.

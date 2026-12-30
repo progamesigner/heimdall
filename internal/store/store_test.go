@@ -121,7 +121,7 @@ func TestUpgradeKeepsEventAndRevision(t *testing.T) {
 			t.Fatal(valid, err)
 		}
 		var revision, migration int
-		if err := db.QueryRow("SELECT revision,migration FROM schema_version").Scan(&revision, &migration); err != nil || revision != 42 || migration != 2 {
+		if err := db.QueryRow("SELECT revision,migration FROM schema_version").Scan(&revision, &migration); err != nil || revision != 42 || migration != 3 {
 			t.Fatal(revision, migration, err)
 		}
 	}

@@ -102,11 +102,7 @@ func (s *Store) prepare(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// The contract release removes only the v0.2.0 interface.
-	if version == 2 && applied == 3 {
-		return tx.Commit()
-	}
-	if version != 1 || applied < 0 || applied > len(files) {
+	if applied < 0 || applied > len(files) || (applied < 3 && version != 1) || (applied >= 3 && version != 2) {
 		return fmt.Errorf("unsupported database schema version %d migration %d", version, applied)
 	}
 	for i := applied + 1; i <= len(files); i++ {
