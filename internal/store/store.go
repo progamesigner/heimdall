@@ -40,6 +40,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxOpenConns(10)
 	s := &Store{db: db}
 	if err := s.prepare(ctx); err != nil {
 		_ = db.Close()
@@ -50,7 +51,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
-// DB is for the side tables (subscriptions, OAuth); the event log goes through Append.
+// DB is for the side tables (subscriptions, OAuth); the event log goes through AppendTx.
 func (s *Store) DB() *sql.DB { return s.db }
 
 // Begin serializes commands through commit, including sequence allocation and schema creation.
@@ -95,29 +96,6 @@ func (s *Store) prepare(ctx context.Context) error {
 // WakeSecret holds the credentials a wake config needs; they live in a side table, not the log.
 type WakeSecret struct {
 	Bearer, Secret, Token string
-}
-
-// Append writes one event and returns it with its sequence number. also, when set, changes side
-// tables or adds events in the same transaction.
-func (s *Store) Append(ctx context.Context, typ, actor string, data any, also func(*sql.Tx) error) (Event, error) {
-	tx, err := Begin(ctx, s.db)
-	if err != nil {
-		return Event{}, err
-	}
-	defer tx.Rollback()
-	e, err := AppendTx(ctx, tx, typ, actor, data)
-	if err != nil {
-		return Event{}, err
-	}
-	if also != nil {
-		if err := also(tx); err != nil {
-			return Event{}, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return Event{}, err
-	}
-	return e, nil
 }
 
 // AppendTx writes one event in the caller's transaction.
@@ -177,21 +155,7 @@ func WakeSecrets(ctx context.Context, tx *sql.Tx) (map[string]WakeSecret, error)
 	return out, rows.Err()
 }
 
-// Since returns every event after seq, oldest first.
-func (s *Store) Since(ctx context.Context, seq int64) ([]Event, error) {
-	var out []Event
-	err := s.Replay(ctx, seq, func(e Event) error { out = append(out, e); return nil })
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 // Replay holds the database connection while visiting events in log order.
-func (s *Store) Replay(ctx context.Context, seq int64, visit func(Event) error) error {
-	return Replay(ctx, s.db, seq, visit)
-}
-
 func Replay(ctx context.Context, db interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }, seq int64, visit func(Event) error) error {

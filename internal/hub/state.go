@@ -397,9 +397,7 @@ func (s *state) apply(e Ev) {
 			s.inboxes[id] = box
 		}
 		box.add(item)
-
 	}
-
 }
 
 // describe copies the set fields; readers hold copies of Agent, so maps are replaced, not edited.

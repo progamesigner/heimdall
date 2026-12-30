@@ -47,25 +47,34 @@ func TestReplayStopsOnVisitorErrorAndReleasesConnection(t *testing.T) {
 	}
 	defer s.Close()
 	s.DB().SetMaxOpenConns(1)
+	tx, err := Begin(t.Context(), s.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
 	for i := range 3 {
-		if _, err := s.Append(t.Context(), "test", "owner", i, nil); err != nil {
+		if _, err := AppendTx(t.Context(), tx, "test", "owner", i); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 	// A leaked connection would block the read below, so only the reads are timed, not the disk.
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	stop := errors.New("stop")
 	var visited []int64
-	err = s.Replay(ctx, 1, func(e Event) error {
+	err = Replay(ctx, s.DB(), 1, func(e Event) error {
 		visited = append(visited, e.Seq)
 		return stop
 	})
 	if err != stop || !slices.Equal(visited, []int64{2}) {
 		t.Fatalf("visited %v: %v", visited, err)
 	}
-	events, err := s.Since(ctx, 1)
-	if err != nil || len(events) != 2 || events[1].Seq != 3 {
+	var events []int64
+	err = Replay(ctx, s.DB(), 1, func(e Event) error { events = append(events, e.Seq); return nil })
+	if err != nil || !slices.Equal(events, []int64{2, 3}) {
 		t.Fatalf("read after stop: %v %v", events, err)
 	}
 }
@@ -81,7 +90,7 @@ func TestConcurrentSchemaCreation(t *testing.T) {
 				return
 			}
 			defer st.Close()
-			if _, err := st.Since(t.Context(), 0); err != nil {
+			if err := Replay(t.Context(), st.DB(), 0, func(Event) error { return nil }); err != nil {
 				t.Error(err)
 			}
 		})

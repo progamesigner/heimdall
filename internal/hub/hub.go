@@ -11,7 +11,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-
 	"net/url"
 	"reflect"
 	"regexp"
@@ -47,7 +46,6 @@ func IsCode(err error, code string) bool {
 
 type Hub struct {
 	store *store.Store
-
 	// write is held from validation to fold, so commands see every earlier one.
 	write sync.Mutex
 	// Readers of the current projection can proceed during a commit.

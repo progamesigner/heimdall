@@ -70,7 +70,7 @@ func TestReplayRebuildsTheLiveState(t *testing.T) {
 	must(h.RemoveAgent(gone))
 
 	types := map[string]bool{}
-	must(st.Replay(ctx, 0, func(e store.Event) error { types[e.Type] = true; return nil }))
+	must(store.Replay(ctx, st.DB(), 0, func(e store.Event) error { types[e.Type] = true; return nil }))
 	if len(types) != 12 {
 		t.Fatalf("the script covers %d event types: %v", len(types), types)
 	}
