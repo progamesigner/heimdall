@@ -200,17 +200,20 @@ func (s *Server) Challenge(w http.ResponseWriter, r *http.Request, invalid bool)
 }
 
 // Authenticate maps an OAuth access token to its agent, if it was issued for this resource.
-func (s *Server) Authenticate(r *http.Request, token string) (hub.Agent, bool) {
+func (s *Server) Authenticate(r *http.Request, token string) (hub.Agent, bool, error) {
 	var id, resource string
 	var expires int64
 	err := s.db.QueryRowContext(r.Context(), `SELECT g.agent, g.resource, t.expires_ms FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id WHERE t.hash = $1 AND t.kind = 'access' AND g.revoked_ms IS NULL`,
 		hash(token)).Scan(&id, &resource, &expires)
-	if err != nil || s.now().UnixMilli() >= expires || resource != s.Resource(r) {
-		return hub.Agent{}, false
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return hub.Agent{}, false, err
+	}
+	if errors.Is(err, sql.ErrNoRows) || s.now().UnixMilli() >= expires || resource != s.Resource(r) {
+		return hub.Agent{}, false, nil
 	}
 	// Agent IDs are never reused, so a removed agent's token cannot reach its successor.
 	agent, err := s.hub.Agent(id)
-	return agent, err == nil
+	return agent, err == nil, nil
 }
 
 // ---- client registration ----
@@ -330,6 +333,8 @@ func isMetadataURL(id string, insecure bool) bool {
 	return u.Scheme == "https" || (insecure && u.Scheme == "http")
 }
 
+var errClientLookup = errors.New("client database unavailable")
+
 func (s *Server) client(r *http.Request, id string) (client, error) {
 	if isMetadataURL(id, s.cfg.AllowInsecure) {
 		return s.metadataClient(r, id)
@@ -337,10 +342,12 @@ func (s *Server) client(r *http.Request, id string) (client, error) {
 	var c client
 	var uris string
 	err := s.db.QueryRowContext(r.Context(), `SELECT id, name, redirect_uris, secret_hash FROM oauth_clients WHERE id = $1 AND (created_ms > $2 OR EXISTS (SELECT 1 FROM oauth_grants WHERE client_id = oauth_clients.id))`, id, s.now().Add(-registrationTTL).UnixMilli()).Scan(&c.ID, &c.Name, &uris, &c.secretHash)
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		return client{}, errors.New("unknown client_id")
 	}
-	_ = json.Unmarshal([]byte(uris), &c.RedirectURIs)
+	if err != nil || json.Unmarshal([]byte(uris), &c.RedirectURIs) != nil {
+		return client{}, errClientLookup
+	}
 	return c, nil
 }
 
@@ -438,6 +445,10 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	iss := s.Issuer(r)
 	c, err := s.client(r, q.Get("client_id"))
+	if errors.Is(err, errClientLookup) {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	if err != nil {
 		s.page(w, http.StatusBadRequest, pageData{Title: "Cannot connect", Error: err.Error()})
 		return
@@ -476,7 +487,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		redirectURI: redirect, state: state, challenge: q.Get("code_challenge"), resource: resource, issuer: iss, csrf: random("", 18),
 	}
 	if err := s.createRequest(req); err != nil {
-		http.Error(w, "database unavailable", 500)
+		http.Error(w, "database unavailable", http.StatusInternalServerError)
 		return
 	}
 	// A stable address, so reloading or auto-refreshing never opens another request.
@@ -487,7 +498,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 func (s *Server) approveForm(w http.ResponseWriter, r *http.Request) {
 	snapshot, err := s.request(r.URL.Query().Get("request"))
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		http.Error(w, "database unavailable", 500)
+		http.Error(w, "database unavailable", http.StatusInternalServerError)
 		return
 	}
 	if err != nil || snapshot.Status != "pending" || s.now().After(snapshot.Expires) {
@@ -670,7 +681,7 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 	id := r.PostForm.Get("request")
 	snapshot, err := s.request(id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		http.Error(w, "database unavailable", 500)
+		http.Error(w, "database unavailable", http.StatusInternalServerError)
 		return
 	}
 	if err != nil || subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(snapshot.csrf)) != 1 {
@@ -683,7 +694,7 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.PostForm.Get("action") == "deny" {
 		if err := s.Deny(id); err != nil && !hub.IsCode(err, "not_found") {
-			http.Error(w, "database unavailable", 500)
+			http.Error(w, "database unavailable", http.StatusInternalServerError)
 			return
 		}
 		s.redirectFor(w, r, id)
@@ -692,7 +703,7 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 	if subtle.ConstantTimeCompare([]byte(r.PostForm.Get("owner_token")), []byte(s.cfg.OwnerToken)) != 1 || s.cfg.OwnerToken == "" {
 		tooMany, err := s.reject(id, maxAttempts)
 		if err != nil && !hub.IsCode(err, "not_found") {
-			http.Error(w, "database unavailable", 500)
+			http.Error(w, "database unavailable", http.StatusInternalServerError)
 			return
 		}
 		if tooMany || err != nil {
@@ -716,7 +727,7 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 func (s *Server) redirectFor(w http.ResponseWriter, r *http.Request, id string) {
 	target, err := s.target(id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		http.Error(w, "database unavailable", 500)
+		http.Error(w, "database unavailable", http.StatusInternalServerError)
 		return
 	}
 	if target == "" {
@@ -734,7 +745,7 @@ func (s *Server) continueAuth(w http.ResponseWriter, r *http.Request) {
 	}
 	snapshot, err := s.request(id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		http.Error(w, "database unavailable", 500)
+		http.Error(w, "database unavailable", http.StatusInternalServerError)
 		return
 	}
 	switch {
@@ -770,13 +781,17 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		secret, _ = url.QueryUnescape(secret)
 	}
 	c, err := s.client(r, clientID)
+	if errors.Is(err, errClientLookup) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "server_error"})
+		return
+	}
 	if err != nil || (c.secretHash != "" && subtle.ConstantTimeCompare([]byte(hash(secret)), []byte(c.secretHash)) != 1) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
 		return
 	}
 	tx, err := store.Begin(r.Context(), s.db)
 	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": "server_error"})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
 	defer tx.Rollback()
@@ -795,7 +810,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 			_, err = tx.Exec("UPDATE oauth_grants SET revoked_ms=$1 WHERE id=$2 AND revoked_ms IS NULL", s.now().UnixMilli(), terr.revokeGrant)
 		}
 		if err != nil || tx.Commit() != nil {
-			writeJSON(w, 500, map[string]string{"error": "server_error"})
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 			return
 		}
 		writeJSON(w, terr.status, map[string]string{"error": terr.code, "error_description": terr.desc})
@@ -811,7 +826,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := tx.Commit(); err != nil {
-		writeJSON(w, 500, map[string]string{"error": "server_error"})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -823,8 +838,8 @@ var verifierPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
 
 func (s *Server) exchangeCode(tx *sql.Tx, c client, f url.Values) (string, *tokenError) {
 	h := hash(f.Get("code"))
-	invalid := &tokenError{status: 400, code: "invalid_grant", desc: "the code is invalid, expired or used"}
-	failure := &tokenError{status: 500, code: "server_error"}
+	invalid := &tokenError{status: http.StatusBadRequest, code: "invalid_grant", desc: "the code is invalid, expired or used"}
+	failure := &tokenError{status: http.StatusInternalServerError, code: "server_error"}
 	now := s.now()
 	if _, err := tx.Exec(`DELETE FROM oauth_spent_codes WHERE expires_ms <= $1`, now.UnixMilli()); err != nil {
 		return "", failure
@@ -873,8 +888,13 @@ func (s *Server) refresh(tx *sql.Tx, c client, f url.Values) (string, *tokenErro
 	err := tx.QueryRow(`SELECT t.grant_id, g.client_id, t.expires_ms, t.used_ms, g.revoked_ms FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id WHERE t.hash = $1 AND t.kind = 'refresh'`,
 		hash(f.Get("refresh_token"))).Scan(&grant, &clientID, &expires, &used, &revoked)
 	invalid := &tokenError{status: http.StatusBadRequest, code: "invalid_grant", desc: "the refresh token is invalid, expired or used"}
+	failure := &tokenError{status: http.StatusInternalServerError, code: "server_error"}
 	switch {
-	case err != nil, revoked.Valid, clientID != c.ID:
+	case errors.Is(err, sql.ErrNoRows):
+		return "", invalid
+	case err != nil:
+		return "", failure
+	case revoked.Valid, clientID != c.ID:
 		return "", invalid
 	case used.Valid:
 		// Refresh tokens rotate; seeing a used one again means it leaked.
@@ -885,9 +905,13 @@ func (s *Server) refresh(tx *sql.Tx, c client, f url.Values) (string, *tokenErro
 	}
 	res, err := tx.Exec(`UPDATE oauth_tokens SET used_ms = $1 WHERE hash = $2 AND used_ms IS NULL`, s.now().UnixMilli(), hash(f.Get("refresh_token")))
 	if err != nil {
-		return "", invalid
+		return "", failure
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return "", failure
+	}
+	if n != 1 {
 		invalid.revokeGrant = grant
 		return "", invalid
 	}

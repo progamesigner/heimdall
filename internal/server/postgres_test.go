@@ -33,13 +33,13 @@ func TestReplicaReadsAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b.rpc(token, "tools/list", nil).Status != 401 || b.rpc(next, "tools/list", nil).Status != 200 {
+	if b.rpc(token, "tools/list", nil).Status != http.StatusUnauthorized || b.rpc(next, "tools/list", nil).Status != http.StatusOK {
 		t.Fatal("stale token mapping")
 	}
 	if err := a.Hub.RemoveAgent(id); err != nil {
 		t.Fatal(err)
 	}
-	if b.rpc(next, "tools/list", nil).Status != 401 {
+	if b.rpc(next, "tools/list", nil).Status != http.StatusUnauthorized {
 		t.Fatal("removed agent authenticated")
 	}
 }
@@ -113,7 +113,7 @@ func TestReplicaOAuth(t *testing.T) {
 		form := url.Values{"grant_type": {"authorization_code"}, "client_id": {client}, "code": {loc.Query().Get("code")}, "code_verifier": {p.verifier}}
 		if refresh {
 			status, out := exchange(t, b, form)
-			if status != 200 {
+			if status != http.StatusOK {
 				t.Fatal(status)
 			}
 			form = url.Values{"grant_type": {"refresh_token"}, "client_id": {client}, "refresh_token": {out["refresh_token"].(string)}}
@@ -125,11 +125,11 @@ func TestReplicaOAuth(t *testing.T) {
 		}
 		wg.Wait()
 		slices.Sort(status[:])
-		if status != [2]int{200, 400} {
+		if status != [2]int{http.StatusOK, http.StatusBadRequest} {
 			t.Fatalf("refresh=%t statuses=%v", refresh, status)
 		}
 		repeat()
-		if status, _ := exchange(t, b, form); status != 400 {
+		if status, _ := exchange(t, b, form); status != http.StatusBadRequest {
 			t.Fatal("replay succeeded")
 		}
 		grants, err := a.OAuth.Grants()
@@ -145,7 +145,7 @@ func TestReplicaWake(t *testing.T) {
 	same := func(c *server.Config) { c.DatabaseURL = dsn; c.Wake.Debounce = 300 * time.Millisecond }
 	a, b := start(t, same), start(t, same)
 	tok := addAgent(t, a, "app", &hub.Wake{Type: "webhook", URL: rx.URL, Bearer: "old"})
-	if b.rpc(tok, "tools/list", nil).Status != 200 {
+	if b.rpc(tok, "tools/list", nil).Status != http.StatusOK {
 		t.Fatal("agent missing")
 	}
 	if _, err := a.Hub.UpdateAgent("@app", hub.AgentInput{Wake: &hub.Wake{Type: "webhook", URL: rx.URL, Bearer: "new"}}); err != nil {
@@ -182,7 +182,7 @@ func TestReplicaReclaimsDelivery(t *testing.T) {
 		if block {
 			<-release
 		}
-		return 200, nil
+		return http.StatusOK, nil
 	})
 	a, b := pair(t)
 	defer close(release)

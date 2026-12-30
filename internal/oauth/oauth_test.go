@@ -123,7 +123,7 @@ func TestRemovedAgentDoesNotRecoverConnections(t *testing.T) {
 	if _, _, err := s.hub.AddAgent(hub.AgentInput{Name: ptr("app")}); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := s.Authenticate(httptest.NewRequest("GET", "https://hub.example/mcp", nil), tokens["access_token"]); ok {
+	if _, ok, err := s.Authenticate(httptest.NewRequest("GET", "https://hub.example/mcp", nil), tokens["access_token"]); err != nil || ok {
 		t.Error("old access token revived")
 	}
 	if w := tokenRequest(s, url.Values{"grant_type": {"refresh_token"}, "client_id": f["client_id"], "refresh_token": {tokens["refresh_token"]}}); w.Code != 400 {
@@ -213,7 +213,7 @@ func TestSpentCodeReplayAfterRestartRevokesGrant(t *testing.T) {
 	if w := tokenRequest(restarted, f); w.Code != 400 {
 		t.Fatal("replayed code accepted", w.Code)
 	}
-	if _, ok := restarted.Authenticate(httptest.NewRequest("GET", "https://hub.example/mcp", nil), tokens["access_token"]); ok {
+	if _, ok, err := restarted.Authenticate(httptest.NewRequest("GET", "https://hub.example/mcp", nil), tokens["access_token"]); err != nil || ok {
 		t.Fatal("replay after restart did not revoke access token")
 	}
 	if w := tokenRequest(restarted, url.Values{"grant_type": {"refresh_token"}, "client_id": f["client_id"], "refresh_token": {tokens["refresh_token"]}}); w.Code != 400 {
@@ -362,7 +362,10 @@ func TestAuthenticateDoesNotRebindRemovedAgent(t *testing.T) {
 	entered, release := gateClock(t, s, 1)
 	done := make(chan bool, 1)
 	go func() {
-		_, ok := s.Authenticate(httptest.NewRequest("GET", "https://hub.example/mcp", nil), tokens["access_token"])
+		_, ok, err := s.Authenticate(httptest.NewRequest("GET", "https://hub.example/mcp", nil), tokens["access_token"])
+		if err != nil {
+			t.Error(err)
+		}
 		done <- ok
 	}()
 	<-entered

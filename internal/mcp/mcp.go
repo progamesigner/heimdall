@@ -70,7 +70,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.Hub.Sync(r.Context()); err != nil {
-		http.Error(w, "database unavailable", 503)
+		http.Error(w, "database unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	unauthorized := func() {
@@ -80,7 +80,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.OAuth.Challenge(w, r, r.Header.Get("Authorization") != "")
 	}
-	me, ok := h.authenticate(r)
+	me, ok, err := h.authenticate(r)
+	if err != nil {
+		http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if !ok {
 		unauthorized()
 		return
@@ -164,20 +168,22 @@ func idOrNull(id json.RawMessage) json.RawMessage {
 	return id
 }
 
-func (h *Handler) authenticate(r *http.Request) (hub.Agent, bool) {
+func (h *Handler) authenticate(r *http.Request) (hub.Agent, bool, error) {
 	if t := r.PathValue("token"); t != "" {
 		if !strings.HasPrefix(t, "hr_") {
-			return hub.Agent{}, false
+			return hub.Agent{}, false, nil
 		}
-		return h.Hub.Authenticate(t)
+		a, ok := h.Hub.Authenticate(t)
+		return a, ok, nil
 	}
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	token = strings.TrimSpace(token)
 	if !ok || token == "" {
-		return hub.Agent{}, false
+		return hub.Agent{}, false, nil
 	}
 	if strings.HasPrefix(token, "hr_") {
-		return h.Hub.Authenticate(token)
+		a, ok := h.Hub.Authenticate(token)
+		return a, ok, nil
 	}
 	return h.OAuth.Authenticate(r, token)
 }

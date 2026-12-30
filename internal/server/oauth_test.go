@@ -460,3 +460,26 @@ func TestConfidentialClientNeedsItsSecret(t *testing.T) {
 		t.Fatal("right client secret", r2.StatusCode)
 	}
 }
+
+func TestOAuthDatabaseErrors(t *testing.T) {
+	h := start(t)
+	id := register(t, h, "https://app.example/cb")
+	form := url.Values{"grant_type": {"refresh_token"}, "client_id": {id}, "refresh_token": {"rrt_test"}}
+	for _, table := range []string{"oauth_tokens", "oauth_clients"} {
+		if _, err := h.DB().Exec("ALTER TABLE " + table + " RENAME TO " + table + "_offline"); err != nil {
+			t.Fatal(err)
+		}
+		if table == "oauth_tokens" {
+			if r := h.rpc("rat_test", "tools/list", nil); r.Status < http.StatusInternalServerError {
+				t.Errorf("authenticate: %d", r.Status)
+			}
+		} else {
+			if status, _ := getJSON(t, h.PublicURL+"/oauth/authorize?client_id="+id); status < http.StatusInternalServerError {
+				t.Errorf("authorize: %d", status)
+			}
+		}
+		if status, body := exchange(t, h, form); status < http.StatusInternalServerError || body["error"] != "server_error" {
+			t.Errorf("%s: %d %v", table, status, body)
+		}
+	}
+}

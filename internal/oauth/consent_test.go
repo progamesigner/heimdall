@@ -255,7 +255,7 @@ func TestRedirectDoesNotRenewExpiredCode(t *testing.T) {
 		t.Fatal("missing code")
 	}
 	tok := tokenRequest(f.s, url.Values{"grant_type": {"authorization_code"}, "client_id": {f.clientID}, "code": {u.Query().Get("code")}, "code_verifier": {f.verifier}})
-	if tok.Code != 400 {
+	if tok.Code != http.StatusBadRequest {
 		t.Fatal("redirect renewed expired code")
 	}
 }
