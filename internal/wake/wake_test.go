@@ -248,7 +248,7 @@ func TestWakeReplacementDuringDelivery(t *testing.T) {
 		defer close(done)
 		var seq int64
 		var lease time.Time
-		if err := w.hub.DB().QueryRow("UPDATE wakes SET lease=now()+interval '1 minute' WHERE agent=$1 RETURNING seq,lease", r.ID).Scan(&seq, &lease); err != nil {
+		if err := w.hub.DB().QueryRow("UPDATE wake SET lease=now()+interval '1 minute' WHERE agent=$1 RETURNING seq,lease", r.ID).Scan(&seq, &lease); err != nil {
 			t.Error(err)
 			close(entered)
 			return

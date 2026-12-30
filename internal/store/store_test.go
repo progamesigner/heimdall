@@ -98,14 +98,15 @@ func TestConcurrentSchemaCreation(t *testing.T) {
 	wg.Wait()
 }
 
-func TestUpgradeKeepsRevision(t *testing.T) {
+func TestUpgradeKeepsEventAndRevision(t *testing.T) {
 	dsn := testpg.URL(t)
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err = db.Exec(schema + "INSERT INTO schema_version VALUES (1,42)"); err != nil {
+	if _, err = db.Exec(schema + `INSERT INTO schema_version VALUES (1,42);
+ INSERT INTO events(at_ms,type,actor,data) VALUES (1700000000123,'test','owner','{"id":42}')`); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
@@ -114,9 +115,39 @@ func TestUpgradeKeepsRevision(t *testing.T) {
 			t.Fatal(err)
 		}
 		st.Close()
+		var valid bool
+		if err := db.QueryRow(`SELECT extract(epoch FROM created_at)*1000=1700000000123
+ AND data->>'id'='42' FROM event WHERE seq=1`).Scan(&valid); err != nil || !valid {
+			t.Fatal(valid, err)
+		}
 		var revision, migration int
-		if err := db.QueryRow("SELECT revision,migration FROM schema_version").Scan(&revision, &migration); err != nil || revision != 42 || migration < 1 {
+		if err := db.QueryRow("SELECT revision,migration FROM schema_version").Scan(&revision, &migration); err != nil || revision != 42 || migration != 2 {
 			t.Fatal(revision, migration, err)
+		}
+	}
+}
+
+func TestGrantConstraints(t *testing.T) {
+	s, err := Open(t.Context(), testpg.URL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	db := s.DB()
+	if _, err := db.Exec(`INSERT INTO oauth_request(id,human_code,client_id,client_name,redirect_host,localhost,created_at,expires,status,redirect_uri,state,challenge,resource,issuer,csrf)
+ VALUES ('id','','','','',false,now(),now(),'pending','','','','','','')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO oauth_grant(id,client_id,client_name,redirect_host,agent,resource,created_at) VALUES ('g','','','','','',now())"); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"UPDATE oauth_request SET grant_id='missing'",
+		"UPDATE oauth_request SET status='aproved'",
+		"INSERT INTO oauth_token(hash,grant_id,kind,expires_at) VALUES ('h','g','other',now())",
+	} {
+		if _, err := db.Exec(q); err == nil {
+			t.Error("accepted", q)
 		}
 	}
 }

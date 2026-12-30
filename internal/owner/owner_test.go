@@ -30,7 +30,7 @@ func TestPublicOldSnapshotDoesNotUseSameNameReplacement(t *testing.T) {
 	if _, err := h.Send(hub.Owner, hub.SendInput{To: []string{next.ID}, Content: "new private message"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.DB().Exec("INSERT INTO event_subs VALUES ($1, $2, $3, $4, $5, $6)", "new-sub", next.ID, events.EventName, "https://example.com", "secret", time.Now().Add(time.Hour).UnixMilli()); err != nil {
+	if _, err := st.DB().Exec("INSERT INTO event_sub(id,agent,name,url,secret,expires_at) VALUES ($1, $2, $3, $4, $5, $6)", "new-sub", next.ID, events.EventName, "https://example.com", "secret", time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	stale := api.public(old)
@@ -67,7 +67,7 @@ func BenchmarkOwnerSnapshot(b *testing.B) {
 			b.Fatal(err)
 		}
 		if i == 0 {
-			if _, err := st.DB().Exec("INSERT INTO event_subs VALUES ($1, $2, $3, $4, $5, $6)", "active", r.ID, events.EventName, "https://example.com", "secret", time.Now().Add(time.Hour).UnixMilli()); err != nil {
+			if _, err := st.DB().Exec("INSERT INTO event_sub(id,agent,name,url,secret,expires_at) VALUES ($1, $2, $3, $4, $5, $6)", "active", r.ID, events.EventName, "https://example.com", "secret", time.Now().Add(time.Hour)); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -100,7 +100,7 @@ func TestSnapshotSubscriptionExpiry(t *testing.T) {
 		if name == "active" {
 			expiry = time.Now().Add(time.Hour)
 		}
-		if _, err := st.DB().Exec("INSERT INTO event_subs VALUES ($1, $2, $3, $4, $5, $6)", name, r.ID, events.EventName, "https://example.com", "secret", expiry.UnixMilli()); err != nil {
+		if _, err := st.DB().Exec("INSERT INTO event_sub(id,agent,name,url,secret,expires_at) VALUES ($1, $2, $3, $4, $5, $6)", name, r.ID, events.EventName, "https://example.com", "secret", expiry); err != nil {
 			t.Fatal(err)
 		}
 	}

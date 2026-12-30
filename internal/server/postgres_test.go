@@ -197,7 +197,7 @@ func TestReplicaReclaimsDelivery(t *testing.T) {
 		t.Fatal("delivery did not start")
 	}
 	a.Events.Stop()
-	if _, err := b.DB().Exec("UPDATE deliveries SET lease=now()"); err != nil {
+	if _, err := b.DB().Exec("UPDATE delivery SET lease=now()"); err != nil {
 		t.Fatal(err)
 	}
 	b.Events.Start()

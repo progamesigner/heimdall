@@ -102,6 +102,10 @@ func (s *Store) prepare(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// The contract release removes only the v0.2.0 interface.
+	if version == 2 && applied == 3 {
+		return tx.Commit()
+	}
 	if version != 1 || applied < 0 || applied > len(files) {
 		return fmt.Errorf("unsupported database schema version %d migration %d", version, applied)
 	}
@@ -132,31 +136,32 @@ func AppendTx(ctx context.Context, tx *sql.Tx, typ, actor string, data any) (Eve
 	if err != nil {
 		return Event{}, err
 	}
-	var seq, ms int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO events(at_ms,type,actor,data)
- VALUES (floor(extract(epoch FROM clock_timestamp())*1000),$1,$2,$3) RETURNING seq,at_ms`, typ, actor, string(raw)).Scan(&seq, &ms)
+	var seq int64
+	var at time.Time
+	err = tx.QueryRowContext(ctx, `INSERT INTO event(created_at,type,actor,data)
+ VALUES (date_trunc('milliseconds',clock_timestamp()),$1,$2,$3) RETURNING seq,created_at`, typ, actor, string(raw)).Scan(&seq, &at)
 	if err != nil {
 		return Event{}, err
 	}
-	return Event{Seq: seq, At: time.UnixMilli(ms).UTC(), Type: typ, Actor: actor, Data: raw}, nil
+	return Event{Seq: seq, At: at.UTC(), Type: typ, Actor: actor, Data: raw}, nil
 }
 
 // SaveWakeSecret replaces an agent's wake credentials; empty ones need no row.
 func SaveWakeSecret(tx *sql.Tx, agent string, ws WakeSecret) error {
 	if ws == (WakeSecret{}) {
-		_, err := tx.Exec(`DELETE FROM wake_secrets WHERE agent = $1`, agent)
+		_, err := tx.Exec(`DELETE FROM wake_secret WHERE agent = $1`, agent)
 		return err
 	}
-	_, err := tx.Exec(`INSERT INTO wake_secrets (agent, bearer, secret, token) VALUES ($1, $2, $3, $4) ON CONFLICT (agent) DO UPDATE SET bearer = excluded.bearer, secret = excluded.secret, token = excluded.token`, agent, ws.Bearer, ws.Secret, ws.Token)
+	_, err := tx.Exec(`INSERT INTO wake_secret (agent, bearer, secret, token) VALUES ($1, $2, $3, $4) ON CONFLICT (agent) DO UPDATE SET bearer = excluded.bearer, secret = excluded.secret, token = excluded.token`, agent, ws.Bearer, ws.Secret, ws.Token)
 	return err
 }
 
 // Disconnect ends an agent's OAuth grants and forgets its callbacks and wake credentials.
 func Disconnect(tx *sql.Tx, agent string) error {
-	if _, err := tx.Exec(`UPDATE oauth_grants SET revoked_ms = $1 WHERE agent = $2 AND revoked_ms IS NULL`, time.Now().UnixMilli(), agent); err != nil {
+	if _, err := tx.Exec(`UPDATE oauth_grant SET revoked_at = $1 WHERE agent = $2 AND revoked_at IS NULL`, time.Now(), agent); err != nil {
 		return err
 	}
-	for _, table := range []string{"event_subs", "verified_callbacks", "wake_secrets", "wakes"} {
+	for _, table := range []string{"event_sub", "verified_callback", "wake_secret", "wake"} {
 		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE agent = $1`, agent); err != nil {
 			return err
 		}
@@ -166,7 +171,7 @@ func Disconnect(tx *sql.Tx, agent string) error {
 
 // WakeSecrets returns every stored wake secret by agent.
 func WakeSecrets(ctx context.Context, tx *sql.Tx) (map[string]WakeSecret, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT agent, bearer, secret, token FROM wake_secrets`)
+	rows, err := tx.QueryContext(ctx, `SELECT agent, bearer, secret, token FROM wake_secret`)
 	if err != nil {
 		return nil, err
 	}
@@ -187,7 +192,7 @@ func WakeSecrets(ctx context.Context, tx *sql.Tx) (map[string]WakeSecret, error)
 func Replay(ctx context.Context, db interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }, seq int64, visit func(Event) error) error {
-	rows, err := db.QueryContext(ctx, `SELECT seq, at_ms, type, actor, data FROM events WHERE seq > $1 ORDER BY seq`, seq)
+	rows, err := db.QueryContext(ctx, `SELECT seq, created_at, type, actor, data FROM event WHERE seq > $1 ORDER BY seq`, seq)
 	if err != nil {
 		return err
 	}
@@ -195,12 +200,12 @@ func Replay(ctx context.Context, db interface {
 
 	for rows.Next() {
 		var e Event
-		var ms int64
+		var at time.Time
 		var data []byte
-		if err := rows.Scan(&e.Seq, &ms, &e.Type, &e.Actor, &data); err != nil {
+		if err := rows.Scan(&e.Seq, &at, &e.Type, &e.Actor, &data); err != nil {
 			return err
 		}
-		e.At = time.UnixMilli(ms).UTC()
+		e.At = at.UTC()
 		e.Data = data
 		if err := visit(e); err != nil {
 			return err

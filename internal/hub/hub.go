@@ -306,14 +306,14 @@ func (h *Hub) WhileLive(id string, fn func(*sql.Tx) error) error {
 
 func enqueue(tx *sql.Tx, a *Agent, seq int64) error {
 	if a.Wake.Type != "none" && a.Wake.Type != "mcp_events" {
-		if _, err := tx.Exec(`INSERT INTO wakes(agent,seq) VALUES ($1,$2)
+		if _, err := tx.Exec(`INSERT INTO wake(agent,seq) VALUES ($1,$2)
  ON CONFLICT(agent) DO UPDATE SET seq=excluded.seq, attempt=0,
- queued=CASE WHEN wakes.lease IS NULL THEN wakes.queued ELSE excluded.queued END`, a.ID, seq); err != nil {
+ queued=CASE WHEN wake.lease IS NULL THEN wake.queued ELSE excluded.queued END`, a.ID, seq); err != nil {
 			return err
 		}
 	}
-	_, err := tx.Exec(`INSERT INTO deliveries(sub,seq)
- SELECT id,$2 FROM event_subs WHERE agent=$1 AND name='inbox.message' AND expires_ms>$3`, a.ID, seq, time.Now().UnixMilli())
+	_, err := tx.Exec(`INSERT INTO delivery(sub,seq)
+ SELECT id,$2 FROM event_sub WHERE agent=$1 AND name='inbox.message' AND expires_at>$3`, a.ID, seq, time.Now())
 	return err
 }
 

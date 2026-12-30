@@ -115,8 +115,8 @@ func TestRemovedAgentDoesNotRecoverConnections(t *testing.T) {
 	s, _ := testServer(t)
 	f, tokens := issueTokens(t, s)
 	original := s.hub.Agents()[0].ID
-	mustExec(t, s, `INSERT INTO event_subs VALUES ('sub', $1, 'app', 'https://app.example/events', 'secret', $2)`, original, s.now().Add(time.Hour).UnixMilli())
-	mustExec(t, s, `INSERT INTO verified_callbacks VALUES ($1, 'https://app.example/events', $2)`, original, s.now().UnixMilli())
+	mustExec(t, s, `INSERT INTO event_sub(id,agent,name,url,secret,expires_at) VALUES ('sub', $1, 'app', 'https://app.example/events', 'secret', $2)`, original, s.now().Add(time.Hour))
+	mustExec(t, s, `INSERT INTO verified_callback(agent,url,verified_at) VALUES ($1, 'https://app.example/events', $2)`, original, s.now())
 	if err := s.hub.RemoveAgent(original); err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestRemovedAgentDoesNotRecoverConnections(t *testing.T) {
 	if w := tokenRequest(s, url.Values{"grant_type": {"refresh_token"}, "client_id": f["client_id"], "refresh_token": {tokens["refresh_token"]}}); w.Code != 400 {
 		t.Error("old refresh token revived", w.Code)
 	}
-	for _, table := range []string{"event_subs", "verified_callbacks"} {
+	for _, table := range []string{"event_sub", "verified_callback"} {
 		var n int
 		if err := s.db.QueryRow(`SELECT COUNT(*) FROM `+table+` WHERE agent = $1`, original).Scan(&n); err != nil {
 			t.Fatal(err)
@@ -149,11 +149,11 @@ func TestRegistrationReclaimsUnconsentedClients(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 1000; i++ {
-		if _, err := tx.Exec(`INSERT INTO oauth_clients VALUES ($1, '', 'app', '["https://app.example/cb"]', $2)`, fmt.Sprint(i), now.Add(-25*time.Hour).UnixMilli()); err != nil {
+		if _, err := tx.Exec(`INSERT INTO oauth_client(id,secret_hash,name,redirect_uris,created_at) VALUES ($1, '', 'app', '["https://app.example/cb"]', $2)`, fmt.Sprint(i), now.Add(-25*time.Hour)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := tx.Exec(`INSERT INTO oauth_grants VALUES ('grant', '0', 'app', 'app.example', 'app', 'https://hub.example/mcp', $1, NULL)`, now.UnixMilli()); err != nil {
+	if _, err := tx.Exec(`INSERT INTO oauth_grant(id,client_id,client_name,redirect_host,agent,resource,created_at,revoked_at) VALUES ('grant', '0', 'app', 'app.example', 'app', 'https://hub.example/mcp', $1, NULL)`, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -166,7 +166,7 @@ func TestRegistrationReclaimsUnconsentedClients(t *testing.T) {
 		t.Fatal("unconsented registrations must expire", w.Code, w.Body.String())
 	}
 	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM oauth_clients`).Scan(&n); err != nil {
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM oauth_client`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 2 {
@@ -253,7 +253,7 @@ func TestSpentCodeRetentionExpires(t *testing.T) {
 	s.nowFor = func() time.Time { return now }
 	f, _ := issueTokens(t, s)
 	var storedHash string
-	if err := s.db.QueryRow(`SELECT hash FROM oauth_spent_codes`).Scan(&storedHash); err != nil {
+	if err := s.db.QueryRow(`SELECT hash FROM oauth_spent_code`).Scan(&storedHash); err != nil {
 		t.Fatal(err)
 	}
 	if storedHash != hash(f.Get("code")) {
@@ -264,7 +264,7 @@ func TestSpentCodeRetentionExpires(t *testing.T) {
 		t.Fatal("expired replay accepted", w.Code)
 	}
 	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM oauth_spent_codes`).Scan(&n); err != nil {
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM oauth_spent_code`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 0 {
@@ -429,7 +429,7 @@ func TestApproveGrantFailureCleansUpOnlyNewAgent(t *testing.T) {
 			if existing {
 				agent, name = s.hub.Agents()[0].ID, ""
 			}
-			mustExec(t, s, `ALTER TABLE oauth_grants ADD CONSTRAINT "simulated grant write failure" CHECK (false) NOT VALID`)
+			mustExec(t, s, `ALTER TABLE oauth_grant ADD CONSTRAINT "simulated grant write failure" CHECK (false) NOT VALID`)
 			if err := s.Approve("second", agent, name); err == nil || !strings.Contains(err.Error(), "simulated grant write failure") {
 				t.Fatalf("approve grant failure: %v", err)
 			}
@@ -446,7 +446,7 @@ func TestApproveGrantFailureCleansUpOnlyNewAgent(t *testing.T) {
 			if get(t, s, "second").Status != "pending" || len(grants) != 1 {
 				t.Fatal("failed approval changed request or grants")
 			}
-			mustExec(t, s, `ALTER TABLE oauth_grants DROP CONSTRAINT "simulated grant write failure"`)
+			mustExec(t, s, `ALTER TABLE oauth_grant DROP CONSTRAINT "simulated grant write failure"`)
 			if err := s.Approve("second", agent, name); err != nil {
 				t.Fatalf("retry approval: %v", err)
 			}
@@ -496,7 +496,7 @@ func TestCleanupPreservesRefreshReplayEvidence(t *testing.T) {
 			t.Fatal(err)
 		}
 		var n, c int
-		if err := s.db.QueryRow("SELECT (SELECT count(*) FROM oauth_tokens),(SELECT count(*) FROM oauth_clients)").Scan(&n, &c); err != nil || n != tokens || c != clients {
+		if err := s.db.QueryRow("SELECT (SELECT count(*) FROM oauth_token),(SELECT count(*) FROM oauth_client)").Scan(&n, &c); err != nil || n != tokens || c != clients {
 			t.Fatal(n, c, err)
 		}
 	}

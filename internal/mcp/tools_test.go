@@ -79,11 +79,11 @@ func TestRemovedAgentCannotFinishACall(t *testing.T) {
 		"to": []string{"@owner"}, "content": "x", "action": "x"}
 	const url = "http://callback.example/events"
 	secret := "whsec_" + base64.StdEncoding.EncodeToString(make([]byte, 32))
-	expires := time.Now().Add(time.Hour).UnixMilli()
-	if _, err := st.DB().Exec("INSERT INTO verified_callbacks VALUES ($1,$2,$3)", next.ID, url, expires); err != nil {
+	expires := time.Now().Add(time.Hour)
+	if _, err := st.DB().Exec("INSERT INTO verified_callback(agent,url,verified_at) VALUES ($1,$2,$3)", next.ID, url, expires); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.DB().Exec("INSERT INTO event_subs VALUES ('sub',$1,'inbox.message',$2,$3,$4)", next.ID, url, secret, expires); err != nil {
+	if _, err := st.DB().Exec("INSERT INTO event_sub(id,agent,name,url,secret,expires_at) VALUES ('sub',$1,'inbox.message',$2,$3,$4)", next.ID, url, secret, expires); err != nil {
 		t.Fatal(err)
 	}
 	subscription := map[string]any{"name": events.EventName, "cursor": "0", "delivery": map[string]any{"mode": "webhook", "url": url, "secret": secret}}

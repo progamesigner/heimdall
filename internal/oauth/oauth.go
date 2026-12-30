@@ -202,13 +202,13 @@ func (s *Server) Challenge(w http.ResponseWriter, r *http.Request, invalid bool)
 // Authenticate maps an OAuth access token to its agent, if it was issued for this resource.
 func (s *Server) Authenticate(r *http.Request, token string) (hub.Agent, bool, error) {
 	var id, resource string
-	var expires int64
-	err := s.db.QueryRowContext(r.Context(), `SELECT g.agent, g.resource, t.expires_ms FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id WHERE t.hash = $1 AND t.kind = 'access' AND g.revoked_ms IS NULL`,
+	var expires time.Time
+	err := s.db.QueryRowContext(r.Context(), `SELECT g.agent, g.resource, t.expires_at FROM oauth_token t JOIN oauth_grant g ON g.id = t.grant_id WHERE t.hash = $1 AND t.kind = 'access' AND g.revoked_at IS NULL`,
 		hash(token)).Scan(&id, &resource, &expires)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return hub.Agent{}, false, err
 	}
-	if errors.Is(err, sql.ErrNoRows) || s.now().UnixMilli() >= expires || resource != s.Resource(r) {
+	if errors.Is(err, sql.ErrNoRows) || !s.now().Before(expires) || resource != s.Resource(r) {
 		return hub.Agent{}, false, nil
 	}
 	// Agent IDs are never reused, so a removed agent's token cannot reach its successor.
@@ -286,7 +286,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var n, recent int
-	if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*), COUNT(*) FILTER (WHERE created_ms > $1) FROM oauth_clients`, now.Add(-time.Minute).UnixMilli()).Scan(&n, &recent); err != nil {
+	if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*), COUNT(*) FILTER (WHERE created_at > $1) FROM oauth_client`, now.Add(-time.Minute)).Scan(&n, &recent); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
@@ -306,8 +306,8 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		secretHash = hash(secret)
 	}
 	uris, _ := json.Marshal(in.RedirectURIs)
-	if _, err := tx.ExecContext(r.Context(), `INSERT INTO oauth_clients (id, secret_hash, name, redirect_uris, created_ms) VALUES ($1, $2, $3, $4, $5)`,
-		id, secretHash, name, string(uris), now.UnixMilli()); err != nil {
+	if _, err := tx.ExecContext(r.Context(), `INSERT INTO oauth_client (id, secret_hash, name, redirect_uris, created_at) VALUES ($1, $2, $3, $4, $5)`,
+		id, secretHash, name, string(uris), now); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
@@ -341,7 +341,7 @@ func (s *Server) client(r *http.Request, id string) (client, error) {
 	}
 	var c client
 	var uris string
-	err := s.db.QueryRowContext(r.Context(), `SELECT id, name, redirect_uris, secret_hash FROM oauth_clients WHERE id = $1 AND (created_ms > $2 OR EXISTS (SELECT 1 FROM oauth_grants WHERE client_id = oauth_clients.id))`, id, s.now().Add(-registrationTTL).UnixMilli()).Scan(&c.ID, &c.Name, &uris, &c.secretHash)
+	err := s.db.QueryRowContext(r.Context(), `SELECT id, name, redirect_uris, secret_hash FROM oauth_client WHERE id = $1 AND (created_at > $2 OR EXISTS (SELECT 1 FROM oauth_grant WHERE client_id = oauth_client.id))`, id, s.now().Add(-registrationTTL)).Scan(&c.ID, &c.Name, &uris, &c.secretHash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return client{}, errors.New("unknown client_id")
 	}
@@ -514,11 +514,11 @@ func (s *Server) createRequest(r *Request) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM oauth_requests WHERE expires<$1 AND (code_expires IS NULL OR code_expires<$1)`, s.now()); err != nil {
+	if _, err := tx.Exec(`DELETE FROM oauth_request WHERE expires<$1 AND (code_expires IS NULL OR code_expires<$1)`, s.now()); err != nil {
 		return err
 	}
-	_, err = tx.Exec(`INSERT INTO oauth_requests (id, human_code, client_id, client_name, redirect_host, localhost,
- created, expires, status, redirect_uri, state, challenge, resource, issuer, csrf)
+	_, err = tx.Exec(`INSERT INTO oauth_request (id, human_code, client_id, client_name, redirect_host, localhost,
+ created_at, expires, status, redirect_uri, state, challenge, resource, issuer, csrf)
  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`, r.ID, r.Code, r.ClientID, r.ClientName, r.RedirectHost, r.Localhost,
 		r.Created, r.Expires, r.Status, r.redirectURI, r.state, r.challenge, r.resource, r.issuer, r.csrf)
 	if err != nil {
@@ -534,8 +534,8 @@ func notify(tx *sql.Tx) error {
 	return tx.Commit()
 }
 
-const requestQuery = `SELECT id, human_code, client_id, client_name, redirect_host, localhost, created, expires, status,
-redirect_uri,state,challenge,resource,issuer,csrf,COALESCE(nonce,'') FROM oauth_requests`
+const requestQuery = `SELECT id, human_code, client_id, client_name, redirect_host, localhost, created_at, expires, status,
+redirect_uri,state,challenge,resource,issuer,csrf,COALESCE(nonce,'') FROM oauth_request`
 
 func scanRequest(row interface{ Scan(...any) error }) (Request, error) {
 	var r Request
@@ -549,7 +549,7 @@ func (s *Server) request(id string) (Request, error) {
 }
 
 func (s *Server) Pending() ([]Request, error) {
-	rows, err := s.db.Query(requestQuery+" WHERE status='pending' AND expires>=$1 ORDER BY created", s.now())
+	rows, err := s.db.Query(requestQuery+" WHERE status='pending' AND expires>=$1 ORDER BY created_at", s.now())
 	if err != nil {
 		return nil, err
 	}
@@ -596,7 +596,7 @@ func (s *Server) Approve(id, agent, name string) error {
 	grant := random("gr_", 12)
 	now := s.now()
 	return s.hub.Grant(agent, name, func(tx *sql.Tx, as string) error {
-		res, err := tx.Exec(`UPDATE oauth_requests SET status='approved',grant_id=$2,nonce=$3,expires=$4
+		res, err := tx.Exec(`UPDATE oauth_request SET status='approved',grant_id=$2,nonce=$3,expires=$4
  WHERE id=$1 AND status='pending' AND expires>=$5`, id, grant, random("", 32), now.Add(requestTTL), now)
 		if err != nil {
 			return err
@@ -604,8 +604,8 @@ func (s *Server) Approve(id, agent, name string) error {
 		if n, _ := res.RowsAffected(); n == 0 {
 			return closed(id)
 		}
-		if _, err := tx.Exec(`INSERT INTO oauth_grants(id,client_id,client_name,redirect_host,agent,resource,created_ms)
- VALUES ($1,$2,$3,$4,$5,$6,$7)`, grant, req.ClientID, req.ClientName, req.RedirectHost, as, req.resource, now.UnixMilli()); err != nil {
+		if _, err := tx.Exec(`INSERT INTO oauth_grant(id,client_id,client_name,redirect_host,agent,resource,created_at)
+ VALUES ($1,$2,$3,$4,$5,$6,$7)`, grant, req.ClientID, req.ClientName, req.RedirectHost, as, req.resource, now); err != nil {
 			return err
 		}
 		_, err = tx.Exec("UPDATE schema_version SET revision=revision+1")
@@ -631,7 +631,7 @@ func (s *Server) target(id string) (string, error) {
 	mac := hmac.New(sha256.New, []byte(s.cfg.OwnerToken))
 	fmt.Fprintf(mac, "heimdall/oauth/authorization-code/v1/%s/%s", id, req.nonce)
 	code := "rac_" + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:24])
-	if _, err := s.db.Exec(`UPDATE oauth_requests SET code_hash=$2,code_expires=$3 WHERE id=$1 AND code_hash IS NULL`, id, hash(code), s.now().Add(codeTTL)); err != nil {
+	if _, err := s.db.Exec(`UPDATE oauth_request SET code_hash=$2,code_expires=$3 WHERE id=$1 AND code_hash IS NULL`, id, hash(code), s.now().Add(codeTTL)); err != nil {
 		return "", err
 	}
 	u, _ := url.Parse(req.redirectURI)
@@ -657,7 +657,7 @@ func (s *Server) reject(id string, limit int) (bool, error) {
 	}
 	defer tx.Rollback()
 	var denied bool
-	err = tx.QueryRow(`UPDATE oauth_requests SET attempts=attempts+1,
+	err = tx.QueryRow(`UPDATE oauth_request SET attempts=attempts+1,
  status=CASE WHEN attempts+1 >= $2 THEN 'denied' ELSE status END
  WHERE id=$1 AND status='pending' RETURNING status='denied'`, id, limit).Scan(&denied)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -807,7 +807,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	}
 	if terr != nil {
 		if terr.revokeGrant != "" {
-			_, err = tx.Exec("UPDATE oauth_grants SET revoked_ms=$1 WHERE id=$2 AND revoked_ms IS NULL", s.now().UnixMilli(), terr.revokeGrant)
+			_, err = tx.Exec("UPDATE oauth_grant SET revoked_at=$1 WHERE id=$2 AND revoked_at IS NULL", s.now(), terr.revokeGrant)
 		}
 		if err != nil || tx.Commit() != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
@@ -818,8 +818,8 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	}
 	access, refreshTok := random("rat_", 32), random("rrt_", 32)
 	now := s.now()
-	_, err1 := tx.Exec(`INSERT INTO oauth_tokens (hash, grant_id, kind, expires_ms) VALUES ($1, $2, 'access', $3)`, hash(access), grant, now.Add(accessTTL).UnixMilli())
-	_, err2 := tx.Exec(`INSERT INTO oauth_tokens (hash, grant_id, kind, expires_ms) VALUES ($1, $2, 'refresh', $3)`, hash(refreshTok), grant, now.Add(refreshTTL).UnixMilli())
+	_, err1 := tx.Exec(`INSERT INTO oauth_token (hash, grant_id, kind, expires_at) VALUES ($1, $2, 'access', $3)`, hash(access), grant, now.Add(accessTTL))
+	_, err2 := tx.Exec(`INSERT INTO oauth_token (hash, grant_id, kind, expires_at) VALUES ($1, $2, 'refresh', $3)`, hash(refreshTok), grant, now.Add(refreshTTL))
 	if err := errors.Join(err1, err2); err != nil {
 		s.log.Error("store tokens", "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
@@ -841,11 +841,11 @@ func (s *Server) exchangeCode(tx *sql.Tx, c client, f url.Values) (string, *toke
 	invalid := &tokenError{status: http.StatusBadRequest, code: "invalid_grant", desc: "the code is invalid, expired or used"}
 	failure := &tokenError{status: http.StatusInternalServerError, code: "server_error"}
 	now := s.now()
-	if _, err := tx.Exec(`DELETE FROM oauth_spent_codes WHERE expires_ms <= $1`, now.UnixMilli()); err != nil {
+	if _, err := tx.Exec(`DELETE FROM oauth_spent_code WHERE expires_at <= $1`, now); err != nil {
 		return "", failure
 	}
 	var grant, clientID, redirectURI, challenge, resource string
-	err := tx.QueryRow("SELECT grant_id FROM oauth_spent_codes WHERE hash=$1", h).Scan(&grant)
+	err := tx.QueryRow("SELECT grant_id FROM oauth_spent_code WHERE hash=$1", h).Scan(&grant)
 	if err == nil {
 		invalid.revokeGrant = grant
 		return "", invalid
@@ -853,7 +853,7 @@ func (s *Server) exchangeCode(tx *sql.Tx, c client, f url.Values) (string, *toke
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", failure
 	}
-	err = tx.QueryRow(`SELECT grant_id,client_id,redirect_uri,challenge,resource FROM oauth_requests
+	err = tx.QueryRow(`SELECT grant_id,client_id,redirect_uri,challenge,resource FROM oauth_request
  WHERE code_hash=$1 AND code_expires>=$2`, h, now).Scan(&grant, &clientID, &redirectURI, &challenge, &resource)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", invalid
@@ -861,7 +861,7 @@ func (s *Server) exchangeCode(tx *sql.Tx, c client, f url.Values) (string, *toke
 	if err != nil {
 		return "", failure
 	}
-	if _, err := tx.Exec("INSERT INTO oauth_spent_codes VALUES ($1,$2,$3)", h, grant, now.Add(refreshTTL).UnixMilli()); err != nil {
+	if _, err := tx.Exec("INSERT INTO oauth_spent_code(hash,grant_id,expires_at) VALUES ($1,$2,$3)", h, grant, now.Add(refreshTTL)); err != nil {
 		return "", failure
 	}
 	if clientID != c.ID {
@@ -883,9 +883,9 @@ func (s *Server) exchangeCode(tx *sql.Tx, c client, f url.Values) (string, *toke
 
 func (s *Server) refresh(tx *sql.Tx, c client, f url.Values) (string, *tokenError) {
 	var grant, clientID string
-	var expires int64
-	var used, revoked sql.NullInt64
-	err := tx.QueryRow(`SELECT t.grant_id, g.client_id, t.expires_ms, t.used_ms, g.revoked_ms FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id WHERE t.hash = $1 AND t.kind = 'refresh'`,
+	var expires time.Time
+	var used, revoked sql.NullTime
+	err := tx.QueryRow(`SELECT t.grant_id, g.client_id, t.expires_at, t.used_at, g.revoked_at FROM oauth_token t JOIN oauth_grant g ON g.id = t.grant_id WHERE t.hash = $1 AND t.kind = 'refresh'`,
 		hash(f.Get("refresh_token"))).Scan(&grant, &clientID, &expires, &used, &revoked)
 	invalid := &tokenError{status: http.StatusBadRequest, code: "invalid_grant", desc: "the refresh token is invalid, expired or used"}
 	failure := &tokenError{status: http.StatusInternalServerError, code: "server_error"}
@@ -900,10 +900,10 @@ func (s *Server) refresh(tx *sql.Tx, c client, f url.Values) (string, *tokenErro
 		// Refresh tokens rotate; seeing a used one again means it leaked.
 		invalid.revokeGrant = grant
 		return "", invalid
-	case s.now().UnixMilli() >= expires:
+	case !s.now().Before(expires):
 		return "", invalid
 	}
-	res, err := tx.Exec(`UPDATE oauth_tokens SET used_ms = $1 WHERE hash = $2 AND used_ms IS NULL`, s.now().UnixMilli(), hash(f.Get("refresh_token")))
+	res, err := tx.Exec(`UPDATE oauth_token SET used_at = $1 WHERE hash = $2 AND used_at IS NULL`, s.now(), hash(f.Get("refresh_token")))
 	if err != nil {
 		return "", failure
 	}
@@ -931,7 +931,7 @@ type Grant struct {
 }
 
 func (s *Server) Grants() ([]Grant, error) {
-	rows, err := s.db.Query(`SELECT id, client_id, client_name, redirect_host, agent, created_ms, revoked_ms FROM oauth_grants ORDER BY created_ms DESC`)
+	rows, err := s.db.Query(`SELECT id, client_id, client_name, redirect_host, agent, created_at, revoked_at FROM oauth_grant ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -939,14 +939,14 @@ func (s *Server) Grants() ([]Grant, error) {
 	var out []Grant
 	for rows.Next() {
 		var g Grant
-		var created int64
-		var revoked sql.NullInt64
+		var created time.Time
+		var revoked sql.NullTime
 		if err := rows.Scan(&g.ID, &g.ClientID, &g.ClientName, &g.RedirectHost, &g.Agent, &created, &revoked); err != nil {
 			return nil, err
 		}
-		g.Created = time.UnixMilli(created).UTC()
+		g.Created = created.UTC()
 		if revoked.Valid {
-			t := time.UnixMilli(revoked.Int64).UTC()
+			t := revoked.Time.UTC()
 			g.Revoked = &t
 		}
 		out = append(out, g)
@@ -956,7 +956,7 @@ func (s *Server) Grants() ([]Grant, error) {
 
 // Revoke ends a grant: its access and refresh tokens stop working at once.
 func (s *Server) Revoke(id string) bool {
-	res, err := s.db.Exec(`UPDATE oauth_grants SET revoked_ms = $1 WHERE id = $2 AND revoked_ms IS NULL`, s.now().UnixMilli(), id)
+	res, err := s.db.Exec(`UPDATE oauth_grant SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL`, s.now(), id)
 	if err != nil {
 		s.log.Error("revoke grant", "err", err)
 		return false
@@ -973,10 +973,10 @@ func (s *Server) Cleanup(ctx context.Context) error {
 	}
 	defer tx.Rollback()
 	now := s.now()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_tokens t WHERE expires_ms <= $1
- AND (used_ms IS NULL OR NOT EXISTS (
- SELECT FROM oauth_tokens live JOIN oauth_grants g ON g.id=live.grant_id
- WHERE live.grant_id=t.grant_id AND live.expires_ms>$1 AND live.used_ms IS NULL AND g.revoked_ms IS NULL))`, now.UnixMilli()); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_token t WHERE expires_at <= $1
+ AND (used_at IS NULL OR NOT EXISTS (
+ SELECT FROM oauth_token live JOIN oauth_grant g ON g.id=live.grant_id
+ WHERE live.grant_id=t.grant_id AND live.expires_at>$1 AND live.used_at IS NULL AND g.revoked_at IS NULL))`, now); err != nil {
 		return err
 	}
 	if err := cleanupClients(ctx, tx, now); err != nil {
@@ -986,8 +986,8 @@ func (s *Server) Cleanup(ctx context.Context) error {
 }
 
 func cleanupClients(ctx context.Context, tx *sql.Tx, now time.Time) error {
-	_, err := tx.ExecContext(ctx, `DELETE FROM oauth_clients c WHERE created_ms <= $1
- AND NOT EXISTS (SELECT FROM oauth_grants WHERE client_id=c.id AND revoked_ms IS NULL)
- AND NOT EXISTS (SELECT FROM oauth_requests WHERE client_id=c.id AND status='pending' AND expires>=$2)`, now.Add(-registrationTTL).UnixMilli(), now)
+	_, err := tx.ExecContext(ctx, `DELETE FROM oauth_client c WHERE created_at <= $1
+ AND NOT EXISTS (SELECT FROM oauth_grant WHERE client_id=c.id AND revoked_at IS NULL)
+ AND NOT EXISTS (SELECT FROM oauth_request WHERE client_id=c.id AND status='pending' AND expires>=$2)`, now.Add(-registrationTTL), now)
 	return err
 }

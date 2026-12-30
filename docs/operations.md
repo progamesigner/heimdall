@@ -48,6 +48,8 @@ export HEIMDALL_TEST_POSTGRES_URL=postgres:///heimdall_test
 go test -race ./...
 ```
 
-The whole database schema is in [schema.sql](../internal/store/schema.sql). If you change it, raise `schemaVersion` in [store.go](../internal/store/store.go). Heimdall refuses incompatible schema versions without changing the database. Split incompatible schema or event changes across two releases so old and new replicas can run together during a rollout.
+[schema.sql](../internal/store/schema.sql) is the v0.2.0 baseline. Add numbered SQL files to [migrations](../internal/store/migrations). Startup applies them in order under the hub advisory lock. A lock wait over three seconds aborts the transaction. Retry startup after the lock clears.
+
+Roll out the build with migration 002 first. It keeps schema version 1 and exposes the old names through writable views. Both builds can read and write the same grants and tokens. You can roll back to v0.2.0 while these views exist. Keep the public URL and owner token unchanged.
 
 The tool names from before the nine-tool core, such as `task_get` and `task_update`, have no aliases. Clients that used them get `unknown tool` and must refresh their tools. The Huginn and Muninn bridge is gone too, and its `HEIMDALL_BRIDGE`, `HEIMDALL_HUGINN_TOKEN`, `HEIMDALL_DISPATCH_TOKEN` and `HEIMDALL_MUNINN_TOKEN` settings are ignored.

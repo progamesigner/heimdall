@@ -86,7 +86,7 @@ func TestSubscribeRefusesRemovedAgentAfterVerification(t *testing.T) {
 			if err == nil {
 				t.Error("verification succeeded after the agent was removed")
 			}
-			for _, table := range []string{"event_subs", "verified_callbacks"} {
+			for _, table := range []string{"event_sub", "verified_callback"} {
 				var n int
 				if err := ev.db.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE agent = $1", dots).Scan(&n); err != nil {
 					t.Fatal(err)

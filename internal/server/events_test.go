@@ -144,7 +144,7 @@ func TestExpiredSubscriptionsAreNotDelivered(t *testing.T) {
 	rx := newReceiver(t, challengeEcho)
 	h.rpc(token, "events/subscribe", map[string]any{"name": "inbox.message", "delivery": map[string]any{"mode": "webhook", "url": rx.URL, "secret": secret(t)}, "ttlMs": 60000})
 	db := h.DB()
-	if _, err := db.ExecContext(context.Background(), `UPDATE event_subs SET expires_ms = $1`, time.Now().Add(-time.Second).UnixMilli()); err != nil {
+	if _, err := db.ExecContext(context.Background(), `UPDATE event_sub SET expires_at = $1`, time.Now().Add(-time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	h.assign("dots", "x")
@@ -156,7 +156,7 @@ func TestExpiredSubscriptionsAreNotDelivered(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n int
-	if err := db.QueryRow("SELECT count(*) FROM event_subs").Scan(&n); err != nil || n != 0 {
+	if err := db.QueryRow("SELECT count(*) FROM event_sub").Scan(&n); err != nil || n != 0 {
 		t.Fatal(n, err)
 	}
 }

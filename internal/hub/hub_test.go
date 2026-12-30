@@ -710,7 +710,7 @@ func TestRemovalFailsUnfinishedWork(t *testing.T) {
 	expect(t, "ask to cancel", update(a, waiting, "cancelled"), "")
 	before := len(h.items(a))
 	for _, id := range []string{a, b, c} {
-		if _, err := h.DB().Exec(`INSERT INTO event_subs VALUES ($1,$1,'inbox.message','url','secret',$2)`, id, time.Now().Add(time.Hour).UnixMilli()); err != nil {
+		if _, err := h.DB().Exec(`INSERT INTO event_sub(id,agent,name,url,secret,expires_at) VALUES ($1,$1,'inbox.message','url','secret',$2)`, id, time.Now().Add(time.Hour)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -723,7 +723,7 @@ func TestRemovalFailsUnfinishedWork(t *testing.T) {
 		t.Fatal("a refused command was recorded")
 	}
 	var total, delegator int
-	if err := h.DB().QueryRow("SELECT count(*),count(*) FILTER (WHERE sub=$1) FROM deliveries", a).Scan(&total, &delegator); err != nil || total != 2 || delegator != 2 {
+	if err := h.DB().QueryRow("SELECT count(*),count(*) FILTER (WHERE sub=$1) FROM delivery", a).Scan(&total, &delegator); err != nil || total != 2 || delegator != 2 {
 		t.Fatalf("deliveries=%d for delegator=%d err=%v", total, delegator, err)
 	}
 	check := func() {
@@ -810,7 +810,7 @@ func TestRemovalIsAtomic(t *testing.T) {
 	a, b := h.add("a"), h.add("b")
 	h.allow(a, b, hub.CanAssign)
 	id := h.assign(a, b)
-	if _, err := h.store.DB().Exec(`ALTER TABLE events ADD CHECK (type <> 'assignment.updated')`); err != nil {
+	if _, err := h.store.DB().Exec(`ALTER TABLE event ADD CHECK (type <> 'assignment.updated')`); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.RemoveAgent(b); err == nil {
@@ -918,7 +918,7 @@ func TestWakeSecretsStayOutOfTheLog(t *testing.T) {
 	}
 	wake(hub.Wake{Type: "claude_routine", RoutineID: "trig_1", Token: "secret-a"})
 	wake(hub.Wake{Type: "webhook", URL: "https://x.example/w", Bearer: "secret-b"})
-	if n := count("SELECT COUNT(*) FROM events WHERE data LIKE '%secret-%'"); n != 0 {
+	if n := count("SELECT COUNT(*) FROM event WHERE data::text LIKE '%secret-%'"); n != 0 {
 		t.Fatalf("%d events hold secrets", n)
 	}
 	h = h.restart()
@@ -926,14 +926,14 @@ func TestWakeSecretsStayOutOfTheLog(t *testing.T) {
 		t.Fatalf("restored wake %+v", got.Wake)
 	}
 	wake(hub.Wake{Type: "none"})
-	if n := count("SELECT COUNT(*) FROM wake_secrets"); n != 0 {
+	if n := count("SELECT COUNT(*) FROM wake_secret"); n != 0 {
 		t.Fatal("a wake without secrets kept some")
 	}
 	wake(hub.Wake{Type: "webhook", URL: "https://x.example/w", Bearer: "secret-c"})
 	if err := h.RemoveAgent(a); err != nil {
 		t.Fatal(err)
 	}
-	if n := count("SELECT COUNT(*) FROM wake_secrets"); n != 0 {
+	if n := count("SELECT COUNT(*) FROM wake_secret"); n != 0 {
 		t.Fatal("a removed agent left secrets")
 	}
 }

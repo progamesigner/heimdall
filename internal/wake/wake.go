@@ -103,9 +103,9 @@ func (w *Waker) claim() (func() error, time.Duration, error) {
 	var delay int64
 	err := db.QueryRow(`WITH job AS (
     SELECT agent, seq, attempt, greatest(lease, ready, queued + $1 * interval '1 microsecond') AS due
-    FROM wakes ORDER BY due, queued LIMIT 1 FOR UPDATE SKIP LOCKED
+    FROM wake ORDER BY due, queued LIMIT 1 FOR UPDATE SKIP LOCKED
  ), claimed AS (
-    UPDATE wakes w SET lease = clock_timestamp() + interval '1 minute'
+    UPDATE wake w SET lease = clock_timestamp() + interval '1 minute'
     FROM job WHERE w.agent = job.agent AND job.due <= now()
     RETURNING w.lease
  )
@@ -132,7 +132,7 @@ func (w *Waker) fire(id string, seq int64, lease time.Time, attempt int) error {
 	gap := w.gaps[a.Wake.Type]
 	if a.LastWake != nil && attempt == 0 {
 		ready := a.LastWake.At.Add(gap)
-		res, err := db.Exec("UPDATE wakes SET ready=$3, lease=NULL WHERE agent=$1 AND lease=$2 AND $3>now()", id, lease, ready)
+		res, err := db.Exec("UPDATE wake SET ready=$3, lease=NULL WHERE agent=$1 AND lease=$2 AND $3>now()", id, lease, ready)
 		if err != nil {
 			return err
 		}
@@ -142,7 +142,7 @@ func (w *Waker) fire(id string, seq int64, lease time.Time, attempt int) error {
 	}
 	finish := func(tx *sql.Tx) error {
 		// Mail arriving during delivery needs a fresh wake.
-		res, err := tx.Exec("DELETE FROM wakes WHERE agent=$1 AND lease=$2 AND seq=$3", id, lease, seq)
+		res, err := tx.Exec("DELETE FROM wake WHERE agent=$1 AND lease=$2 AND seq=$3", id, lease, seq)
 		if err != nil {
 			return err
 		}
@@ -159,7 +159,7 @@ func (w *Waker) fire(id string, seq int64, lease time.Time, attempt int) error {
 		return w.hub.WhileLive(id, finish)
 	}
 	// Reserve the provider interval even if the process dies during the request.
-	res, err := db.Exec(`UPDATE wakes SET ready=clock_timestamp()+$3 * interval '1 microsecond'
+	res, err := db.Exec(`UPDATE wake SET ready=clock_timestamp()+$3 * interval '1 microsecond'
  WHERE agent=$1 AND lease=$2 AND lease>now()`, id, lease, gap.Microseconds())
 	if err != nil {
 		return err
@@ -175,7 +175,7 @@ func (w *Waker) fire(id string, seq int64, lease time.Time, attempt int) error {
 }
 
 func release(tx *sql.Tx, id string, lease time.Time, attempt int, delay time.Duration) error {
-	res, err := tx.Exec(`UPDATE wakes SET lease=NULL, attempt=$3, ready=clock_timestamp()+$4 * interval '1 microsecond'
+	res, err := tx.Exec(`UPDATE wake SET lease=NULL, attempt=$3, ready=clock_timestamp()+$4 * interval '1 microsecond'
  WHERE agent=$1 AND lease=$2`, id, lease, attempt, delay.Microseconds())
 	if err != nil {
 		return err
@@ -268,7 +268,7 @@ func clip(s string, n int) string {
 
 func (w *Waker) StopClaiming() { w.wg.Stop() }
 func (w *Waker) Stop()         { w.wg.Stop(); w.wg.Wait() }
-func (w *Waker) Idle()         { inflight.Idle(w.hub.DB(), "wakes") }
+func (w *Waker) Idle()         { inflight.Idle(w.hub.DB(), "wake") }
 
 // Text is what a woken agent reads: how much is new, the newest item, and what to do.
 func Text(h *hub.Hub, a hub.Agent) (string, int, error) {
