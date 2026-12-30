@@ -55,8 +55,7 @@ type Options struct {
 }
 
 type Waker struct {
-	hub *hub.Hub
-
+	hub     *hub.Hub
 	opts    Options
 	webhook *http.Client
 	gaps    map[string]time.Duration
@@ -91,29 +90,34 @@ func New(h *hub.Hub, log *slog.Logger, opts Options) *Waker {
 	if opts.AllowInsecure {
 		w.webhook = opts.HTTP
 	}
-	w.wg.Start(log, w.claim)
+	w.wg.Start(log, h.Changed, w.claim)
 	return w
 }
 
-func (w *Waker) claim() (func() error, error) {
+func (w *Waker) claim() (func() error, time.Duration, error) {
 	db := w.hub.DB()
 	var id string
 	var seq int64
-	var lease time.Time
+	var lease *time.Time
 	var attempt int
+	var delay int64
 	err := db.QueryRow(`WITH job AS (
-    SELECT agent FROM wakes
-    WHERE (lease IS NULL OR lease <= now()) AND ready <= now()
-      AND queued + $1 * interval '1 microsecond' <= now()
-    ORDER BY queued LIMIT 1 FOR UPDATE SKIP LOCKED
+    SELECT agent, seq, attempt, greatest(lease, ready, queued + $1 * interval '1 microsecond') AS due
+    FROM wakes ORDER BY due, queued LIMIT 1 FOR UPDATE SKIP LOCKED
+ ), claimed AS (
+    UPDATE wakes w SET lease = clock_timestamp() + interval '1 minute'
+    FROM job WHERE w.agent = job.agent AND job.due <= now()
+    RETURNING w.lease
  )
- UPDATE wakes w SET lease = clock_timestamp() + interval '1 minute'
- FROM job WHERE w.agent = job.agent
- RETURNING w.agent, w.seq, w.lease, w.attempt`, w.opts.Debounce.Microseconds()).Scan(&id, &seq, &lease, &attempt)
+ SELECT agent, seq, attempt, (SELECT lease FROM claimed),
+    ceil(extract(epoch FROM due - now()) * 1000000)::bigint FROM job`, w.opts.Debounce.Microseconds()).Scan(&id, &seq, &attempt, &lease, &delay)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return func() error { return w.fire(id, seq, lease, attempt) }, nil
+	if lease == nil {
+		return nil, time.Duration(delay) * time.Microsecond, nil
+	}
+	return func() error { return w.fire(id, seq, *lease, attempt) }, 0, nil
 }
 
 func (w *Waker) fire(id string, seq int64, lease time.Time, attempt int) error {

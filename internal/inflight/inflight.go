@@ -15,29 +15,38 @@ type Group struct {
 	wg     sync.WaitGroup
 }
 
-func (g *Group) Start(log *slog.Logger, claim func() (func() error, error)) {
+func (g *Group) Start(log *slog.Logger, changed func() <-chan struct{}, claim func() (func() error, time.Duration, error)) {
 	ctx, cancel := context.WithCancel(context.Background())
 	g.cancel = cancel
 	g.wg.Go(func() {
-		ticker := time.NewTicker(50 * time.Millisecond)
-		defer ticker.Stop()
+		// A job can reschedule itself without appending a hub event.
+		completed := make(chan struct{}, 1)
 		for ctx.Err() == nil {
-			job, err := claim()
-			if err == nil {
+			events := changed()
+			job, delay, err := claim()
+			if err != nil {
+				if !errors.Is(err, sql.ErrNoRows) {
+					log.Error("claim delivery", "err", err)
+				}
+				delay = time.Second
+			} else if job != nil {
 				g.wg.Go(func() {
 					if err := job(); err != nil {
 						log.Error("delivery", "err", err)
 					}
+					select {
+					case completed <- struct{}{}:
+					default:
+					}
 				})
 				continue
-			}
-			if !errors.Is(err, sql.ErrNoRows) {
-				log.Error("claim delivery", "err", err)
 			}
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-events:
+			case <-completed:
+			case <-time.After(min(delay, time.Second)):
 			}
 		}
 	})

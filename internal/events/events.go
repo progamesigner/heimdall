@@ -17,7 +17,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-
 	"time"
 
 	"github.com/progamesigner/heimdall/internal/hub"
@@ -82,11 +81,10 @@ func New(h *hub.Hub, db *sql.DB, log *slog.Logger, opts Options) *Events {
 	if ev.opts.Backoff == nil {
 		ev.opts.Backoff = func(n int) time.Duration { return 250 * time.Millisecond << n }
 	}
-
 	return ev
 }
 
-func (ev *Events) Start()  { ev.wg.Start(ev.log, ev.claim) }
+func (ev *Events) Start()  { ev.wg.Start(ev.log, ev.hub.Changed, ev.claim) }
 func (ev *Events) Stop()   { ev.wg.Stop() }
 func (ev *Events) Wait()   { ev.wg.Wait() }
 func (ev *Events) Settle() { inflight.Idle(ev.db, "deliveries") }
@@ -280,19 +278,28 @@ func (ev *Events) Subscribed(agent string) bool {
 	return n > 0
 }
 
-func (ev *Events) claim() (func() error, error) {
+func (ev *Events) claim() (func() error, time.Duration, error) {
 	var s sub
 	var seq int64
-	var lease time.Time
+	var lease *time.Time
 	var attempt int
+	var delay int64
 	err := ev.db.QueryRow(`WITH job AS (
- SELECT sub,seq FROM deliveries WHERE lease IS NULL OR lease<=now()
- ORDER BY seq LIMIT 1 FOR UPDATE SKIP LOCKED)
- UPDATE deliveries d SET lease=clock_timestamp()+interval '1 minute'
- FROM job j,event_subs s WHERE d.sub=j.sub AND d.seq=j.seq AND s.id=d.sub
- RETURNING s.id,s.agent,s.name,s.url,s.secret,d.seq,d.lease,d.attempt`).Scan(&s.id, &s.agent, &s.name, &s.url, &s.secret, &seq, &lease, &attempt)
+    SELECT sub, seq, attempt, coalesce(lease, now()) AS due
+    FROM deliveries ORDER BY due, seq LIMIT 1 FOR UPDATE SKIP LOCKED
+ ), claimed AS (
+    UPDATE deliveries d SET lease = clock_timestamp() + interval '1 minute'
+    FROM job WHERE d.sub = job.sub AND d.seq = job.seq AND job.due <= now()
+    RETURNING d.lease
+ )
+ SELECT s.id, s.agent, s.name, s.url, s.secret, job.seq, job.attempt, (SELECT lease FROM claimed),
+    ceil(extract(epoch FROM job.due - now()) * 1000000)::bigint
+ FROM job JOIN event_subs s ON s.id = job.sub`).Scan(&s.id, &s.agent, &s.name, &s.url, &s.secret, &seq, &attempt, &lease, &delay)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+	if lease == nil {
+		return nil, time.Duration(delay) * time.Microsecond, nil
 	}
 	return func() error {
 		if err := ev.hub.Sync(context.Background()); err != nil {
@@ -308,14 +315,14 @@ func (ev *Events) claim() (func() error, error) {
 		}
 		occ := Occurrence(page.Items[0])
 		status, _ := ev.post(context.Background(), s, occ["eventId"].(string), occ)
-		ok := status >= 200 && status < 300
+		ok := status >= http.StatusOK && status < http.StatusMultipleChoices
 		if !ok && status != http.StatusGone && status != http.StatusRequestEntityTooLarge && attempt < 4 {
 			_, err = ev.db.Exec(`UPDATE deliveries SET attempt=attempt+1,lease=clock_timestamp()+$4 * interval '1 microsecond'
- WHERE sub=$1 AND seq=$2 AND lease=$3`, s.id, seq, lease, ev.opts.Backoff(attempt).Microseconds())
+ WHERE sub=$1 AND seq=$2 AND lease=$3`, s.id, seq, *lease, ev.opts.Backoff(attempt).Microseconds())
 			return err
 		}
 		return ev.hub.RecordWake(s.agent, "mcp_events", ok, "HTTP "+strconv.Itoa(status), func(tx *sql.Tx) error {
-			res, err := tx.Exec("DELETE FROM deliveries WHERE sub=$1 AND seq=$2 AND lease=$3", s.id, seq, lease)
+			res, err := tx.Exec("DELETE FROM deliveries WHERE sub=$1 AND seq=$2 AND lease=$3", s.id, seq, *lease)
 			if err != nil {
 				return err
 			}
@@ -327,7 +334,7 @@ func (ev *Events) claim() (func() error, error) {
 			}
 			return err
 		})
-	}, nil
+	}, 0, nil
 }
 
 func (ev *Events) post(ctx context.Context, s sub, webhookID string, payload any) (int, []byte) {
