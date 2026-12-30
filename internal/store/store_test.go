@@ -97,3 +97,26 @@ func TestConcurrentSchemaCreation(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestUpgradeKeepsRevision(t *testing.T) {
+	dsn := testpg.URL(t)
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec(schema + "INSERT INTO schema_version VALUES (1,42)"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		st, err := Open(t.Context(), dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.Close()
+		var revision, migration int
+		if err := db.QueryRow("SELECT revision,migration FROM schema_version").Scan(&revision, &migration); err != nil || revision != 42 || migration < 1 {
+			t.Fatal(revision, migration, err)
+		}
+	}
+}

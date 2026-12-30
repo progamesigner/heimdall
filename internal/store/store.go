@@ -5,7 +5,7 @@ package store
 import (
 	"context"
 	"database/sql"
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,7 +17,8 @@ import (
 //go:embed schema.sql
 var schema string
 
-const schemaVersion = 1
+//go:embed migrations/*.sql
+var migrations embed.FS
 
 // Event is one row of the log.
 type Event struct {
@@ -56,9 +57,19 @@ func (s *Store) DB() *sql.DB { return s.db }
 
 // Begin serializes commands through commit, including sequence allocation and schema creation.
 func Begin(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
+	return begin(ctx, db, false)
+}
+
+func begin(ctx context.Context, db *sql.DB, migrating bool) (*sql.Tx, error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, err
+	}
+	if migrating {
+		if _, err := tx.ExecContext(ctx, "SET LOCAL lock_timeout = '3s'"); err != nil {
+			tx.Rollback()
+			return nil, err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(current_schema()::regnamespace::oid::bigint)`); err != nil {
 		tx.Rollback()
@@ -68,7 +79,7 @@ func Begin(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
 }
 
 func (s *Store) prepare(ctx context.Context) error {
-	tx, err := Begin(ctx, s.db)
+	tx, err := begin(ctx, s.db, true)
 	if err != nil {
 		return err
 	}
@@ -78,19 +89,36 @@ func (s *Store) prepare(ctx context.Context) error {
 		return err
 	}
 	if empty {
-		if _, err := tx.ExecContext(ctx, schema+fmt.Sprintf("INSERT INTO schema_version (version) VALUES (%d)", schemaVersion)); err != nil {
+		if _, err := tx.ExecContext(ctx, schema+"INSERT INTO schema_version (version) VALUES (1)"); err != nil {
 			return err
 		}
-		return tx.Commit()
 	}
-	var version int
-	if err := tx.QueryRowContext(ctx, `SELECT version FROM schema_version`).Scan(&version); err != nil {
+	// v0.2.0 requires version 1 and uses revision to invalidate the hub cache.
+	var version, applied int
+	if err := tx.QueryRowContext(ctx, `SELECT version, COALESCE((to_jsonb(v)->>'migration')::integer,0) FROM schema_version v`).Scan(&version, &applied); err != nil {
 		return err
 	}
-	if version != schemaVersion {
-		return fmt.Errorf("database schema is version %d, but this heimdall needs %d", version, schemaVersion)
+	files, err := migrations.ReadDir("migrations")
+	if err != nil {
+		return err
 	}
-	return nil
+	if version != 1 || applied < 0 || applied > len(files) {
+		return fmt.Errorf("unsupported database schema version %d migration %d", version, applied)
+	}
+	for i := applied + 1; i <= len(files); i++ {
+		path := fmt.Sprintf("migrations/%03d.sql", i)
+		script, err := migrations.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, string(script)); err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE schema_version SET migration=$1", i); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // WakeSecret holds the credentials a wake config needs; they live in a side table, not the log.
