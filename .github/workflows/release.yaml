@@ -119,6 +119,7 @@ jobs:
       attestations: write
       contents: write
       id-token: write
+      packages: read
     runs-on: ubuntu-latest
     env:
       GH_REPO: ${{ github.repository }}
@@ -130,6 +131,11 @@ jobs:
         pattern: heimdall-*
         path: dist
         merge-multiple: true
+    - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     - run: |
         container=$(docker create "ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}")
         docker cp "$container:/licenses" licenses
