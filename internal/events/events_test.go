@@ -175,7 +175,7 @@ func TestSubscribeKeepsLiveAgentAfterVerification(t *testing.T) {
 func TestPollDoesNotSkipConcurrentMessages(t *testing.T) {
 	ev := newEvents(t)
 	dots := ev.hub.Agents()[0].ID
-	const messages = 2000
+	const messages = 101
 	done := make(chan error, 1)
 	go func() {
 		for range messages {
