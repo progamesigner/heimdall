@@ -357,6 +357,9 @@ func (s *state) apply(e Ev) {
 			}
 			s.track(a)
 			item.kind, item.assignment, item.content = "assignment_update", a, withDetail(d.Status, d.Note)
+			if d.Status == "completed" {
+				item.result = a.Result
+			}
 			delete(s.needs, d.ID)
 			if a.From == Owner && (d.Status == "failed" || d.Status == "waiting") {
 				s.needs[d.ID] = Need{order: e.Seq, Kind: "assignment." + d.Status, ID: d.ID, From: a.To, Text: withDetail(a.Title, a.Note), At: e.At, AssignmentID: d.ID}
@@ -480,6 +483,7 @@ type entry struct {
 	seq                 int64
 	at                  time.Time
 	kind, from, content string
+	result              *string
 	message             *Message
 	assignment          *Assignment
 	approval            *Approval
@@ -574,7 +578,7 @@ func (s *state) item(e *entry, reader string) Item {
 	}
 	if about.readableBy(reader) {
 		it.AssignmentID = about.ID
-		it.Assignment = &AssignmentRef{ID: about.ID, Title: about.Title, Status: about.Status, CancelRequested: about.CancelRequested, Result: about.Result}
+		it.Assignment = &AssignmentRef{ID: about.ID, Title: about.Title, Status: about.Status, CancelRequested: about.CancelRequested, Result: e.result}
 	}
 	return it
 }
