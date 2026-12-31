@@ -161,22 +161,24 @@ func TestExpiredSubscriptionsAreNotDelivered(t *testing.T) {
 	}
 }
 
-func TestGoneUnsubscribes(t *testing.T) {
-	h := start(t)
-	token := addAgent(t, h, "dots", nil)
-	rx := newReceiver(t, func(g got) (int, any) {
-		if g.JSON["type"] == "verification" {
-			return 200, map[string]any{"challenge": g.JSON["challenge"]}
+func TestRefusedDeliveriesAreNotRetried(t *testing.T) {
+	for _, status := range []int{http.StatusGone, http.StatusRequestEntityTooLarge} {
+		h := start(t)
+		token := addAgent(t, h, "dots", nil)
+		rx := newReceiver(t, func(g got) (int, any) {
+			if g.JSON["type"] == "verification" {
+				return challengeEcho(g)
+			}
+			return status, map[string]any{}
+		})
+		h.rpc(token, "events/subscribe", map[string]any{"name": "inbox.message", "delivery": map[string]any{"mode": "webhook", "url": rx.URL, "secret": secret(t)}})
+		h.assign("dots", "x")
+		h.Events.Settle()
+		if h.Events.Subscribed(h.agentID("dots")) == (status == http.StatusGone) {
+			t.Error("only 410 ends the subscription", status)
 		}
-		return http.StatusGone, map[string]any{}
-	})
-	h.rpc(token, "events/subscribe", map[string]any{"name": "inbox.message", "delivery": map[string]any{"mode": "webhook", "url": rx.URL, "secret": secret(t)}})
-	h.assign("dots", "x")
-	h.Events.Settle()
-	if h.Events.Subscribed(h.agentID("dots")) {
-		t.Fatal("410 must end the subscription")
-	}
-	if rx.count() != 2 {
-		t.Fatal("410 must not be retried", rx.count())
+		if rx.count() != 2 {
+			t.Error("retried", status, rx.count())
+		}
 	}
 }

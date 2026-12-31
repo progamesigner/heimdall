@@ -620,6 +620,7 @@ func (s *Server) Approve(id, agent, name string) error {
 		name = req.ClientName
 	}
 	if agent != "" {
+		// Settle who a handle means now, before waiting for the lock lets it change hands.
 		if err := s.hub.Sync(context.Background()); err != nil {
 			return err
 		}

@@ -33,7 +33,6 @@ import (
 const (
 	Extension = "io.modelcontextprotocol/events"
 	EventName = "inbox.message"
-	maxBody   = 256 * 1024
 )
 
 const (
@@ -352,10 +351,6 @@ func (ev *Events) claim() (func() error, time.Duration, error) {
 
 func (ev *Events) post(ctx context.Context, s sub, webhookID string, payload any) (int, []byte) {
 	body, _ := json.Marshal(payload)
-	if len(body) > maxBody {
-		return http.StatusRequestEntityTooLarge, nil
-	}
-
 	status, resp := -1, []byte(nil)
 	headers, err := webhooks.Sign(s.secret, webhookID, body, time.Now())
 	if err == nil {

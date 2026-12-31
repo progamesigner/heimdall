@@ -60,5 +60,3 @@ export DATABASE_URL=postgres:///heimdall
 go tool dbmate --migrations-dir migrations --no-dump-schema --migration-lock migrate
 go generate ./internal/store
 ```
-
-The tool names from before the nine-tool core, such as `task_get` and `task_update`, have no aliases. Clients that used them get `unknown tool` and must refresh their tools. The Huginn and Muninn bridge is gone too, and its `HEIMDALL_BRIDGE`, `HEIMDALL_HUGINN_TOKEN`, `HEIMDALL_DISPATCH_TOKEN` and `HEIMDALL_MUNINN_TOKEN` settings are ignored.

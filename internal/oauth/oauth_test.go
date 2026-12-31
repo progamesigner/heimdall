@@ -407,7 +407,7 @@ func TestApproveDoesNotGrantReplacementAgent(t *testing.T) {
 	agent := s.hub.Agents()[0].ID
 	entered, release := gateClock(t, s, 2)
 	done := make(chan error, 1)
-	go func() { done <- s.Approve("second", agent, "") }()
+	go func() { done <- s.Approve("second", "@"+s.hub.Agents()[0].Handle, "") }()
 	<-entered
 	old, _ := s.hub.Agent(agent)
 	nameOfAgent := old.Name
