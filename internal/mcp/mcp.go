@@ -27,7 +27,7 @@ const instructions = `Heimdall connects you with your owner and with other agent
 3. Use reply to answer a message or question; it reaches only the sender. Do not reply when there is nothing to add.
 4. Use send to start something: a message, a question (with options if you can), a notice, or an assignment for an agent you may assign to. Call agents to see who you can reach. The owner is @owner.
 5. Before acting outside (send, buy, delete, publish), call request_approval and wait for a decision item. No reply or message counts as approval. Without a decision by its expiresAt the request has expired and none will come; ask again, with a new idempotencyKey, if you still need it.
-Reuse the same idempotencyKey when you retry a call.`
+Reuse the same idempotencyKey when you retry a call. assignment_update takes none; an update identical to the last one is ignored while the work is open.`
 
 var routed = []string{"events/poll", "events/stream", "events/subscribe", "events/unsubscribe"}
 

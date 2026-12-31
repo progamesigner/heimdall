@@ -422,6 +422,7 @@ func TestAssignmentTransitionsByRole(t *testing.T) {
 		{"assignee", open, "cancelled", ""},
 		{"assignee", open, "queued", "invalid"},
 		{"assignee", closed, "running", "conflict"},
+		{"assignee", closed, "completed", "conflict"},
 		{"assignee", failed, "completed", "conflict"},
 		{"delegator", open, "cancelled", ""},
 		{"delegator", open, "completed", "forbidden"},
@@ -456,6 +457,16 @@ func TestAssignmentTransitionsByRole(t *testing.T) {
 			if tc.want == "" && tc.role != "delegator" && got.Status != tc.to {
 				t.Fatalf("status %s", got.Status)
 			}
+			if seq = h.Seq(); tc.want == "" && tc.role == "assignee" {
+				_, err := h.UpdateAssignment(actors[tc.role], hub.AssignmentUpdate{AssignmentID: id, Status: tc.to, Note: "why"})
+				want := ""
+				if hub.Final(tc.to) {
+					want = "conflict"
+				}
+				if expect(t, "repeat", err, want); h.Seq() != seq {
+					t.Fatal("a repeated update was recorded twice")
+				}
+			}
 		})
 	}
 }
@@ -488,14 +499,14 @@ func TestCancelIsARequestUntilTheAssigneeStops(t *testing.T) {
 	if update(a, "cancelled"); h.Seq() != seq {
 		t.Fatal("asking twice told the assignee twice")
 	}
-	if got := update(b, "cancelled"); got.Status != "cancelled" {
-		t.Fatal(got)
+	if _, err := h.UpdateAssignment(b, hub.AssignmentUpdate{AssignmentID: id, Status: "cancelled", Note: "half done", Result: "draft"}); err != nil {
+		t.Fatal(err)
 	}
 	if got := h.last(a); got.Kind != "assignment_update" || got.Assignment.Status != "cancelled" {
 		t.Fatalf("delegator was not told: %+v", got)
 	}
-	if got := update(hub.Owner, "queued"); got.CancelRequested {
-		t.Fatal("a reopened assignment still asks to be cancelled")
+	if got := update(hub.Owner, "queued"); got.CancelRequested || got.Note != nil || got.Result != nil {
+		t.Fatal("a reopened assignment kept its old request, note or result")
 	}
 	if h.last(a).Assignment.Status != "queued" || h.last(b).Assignment.Status != "queued" {
 		t.Fatal("both sides must hear about the owner's change")

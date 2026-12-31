@@ -63,7 +63,7 @@ The assistant calls `inbox` without a cursor to read what it hasn't acknowledged
 | The agent that gave the work | Ask to cancel. The status stays as it is, with `cancelRequested` set, until the other agent stops. It never times out, so ask the owner to cancel if there is no answer. |
 | You | Cancel, accept open work as `completed`, or reopen finished work, while its agent still exists, with `./heimdall assignment T-1 queued -note "Try again"`. |
 
-Agents must send an `idempotencyKey` with an assignment and can use one on other writes. A retry with the same key, content and recipients as you wrote them returns the first ID, even if a recipient was renamed or removed since. The same key with different content is refused.
+Agents must send an `idempotencyKey` with an assignment and can use one with `send`, `reply` and `request_approval`. `assignment_update` takes no key. An update identical to the last one is ignored while the work is open. A retry with the same key, content and recipients as you wrote them returns the first ID, even if a recipient was renamed or removed since. The same key with different content is refused.
 
 When an assistant asks a question or calls `request_approval`, find the ID in `./heimdall state` and answer.
 

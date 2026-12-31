@@ -349,11 +349,9 @@ func (s *state) apply(e Ev) {
 		if a := s.assignments[d.ID]; a != nil {
 			a.Status, a.UpdatedAt = d.Status, e.At
 			if d.Status == "queued" {
-				a.CancelRequested = false
+				a.CancelRequested, a.Result = false, nil
 			}
-			if d.Note != nil {
-				a.Note = d.Note
-			}
+			a.Note = d.Note
 			if d.Result != nil {
 				a.Result = d.Result
 			}

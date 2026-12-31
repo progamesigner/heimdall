@@ -965,6 +965,9 @@ func (h *Hub) UpdateAssignment(actor string, in AssignmentUpdate) (Assignment, e
 			default:
 				return "", nil, fail("invalid", "status must be received, running, waiting, completed, failed or cancelled")
 			}
+			if !closed && a.Status == d.Status && reflect.DeepEqual(a.Note, d.Note) && (d.Result == nil || reflect.DeepEqual(a.Result, d.Result)) {
+				return "", nil, nil
+			}
 		default:
 			if in.Status != "cancelled" || d.Result != nil {
 				return "", nil, fail("forbidden", "you gave this work; you can only ask to cancel it, with an optional note")
