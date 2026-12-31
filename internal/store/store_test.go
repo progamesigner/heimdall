@@ -49,13 +49,17 @@ func TestReplayStopsOnVisitorErrorAndReleasesConnection(t *testing.T) {
 	}
 }
 
-func TestGrantConstraints(t *testing.T) {
+func TestSessionAndGrantConstraints(t *testing.T) {
 	s, err := Open(testpg.URL(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
 	db := s.DB()
+	var idle string
+	if err := db.QueryRow("SHOW idle_in_transaction_session_timeout").Scan(&idle); err != nil || idle != "5s" {
+		t.Fatal(idle, err)
+	}
 	if _, err := db.Exec(`INSERT INTO oauth_request(id,human_code,client_id,client_name,redirect_host,localhost,created_at,expires,status,redirect_uri,state,challenge,resource,issuer,csrf)
  VALUES ('id','','','','',false,now(),now(),'pending','','','','','','')`); err != nil {
 		t.Fatal(err)
@@ -71,5 +75,18 @@ func TestGrantConstraints(t *testing.T) {
 		if _, err := db.Exec(q); err == nil {
 			t.Error("accepted", q)
 		}
+	}
+}
+
+func TestSilentDatabaseFails(t *testing.T) {
+	t.Parallel()
+	s, err := Open(testpg.URL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	start := time.Now()
+	if _, err := s.DB().Exec("SELECT pg_sleep(15)"); err == nil || time.Since(start) > silence+3*time.Second {
+		t.Fatal("waited past the limit", time.Since(start), err)
 	}
 }
