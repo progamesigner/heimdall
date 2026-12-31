@@ -56,7 +56,7 @@ func TestReplayRebuildsTheLiveState(t *testing.T) {
 	must(h.Dismiss(n.ID))
 	p, err := h.RequestApproval(b, ApprovalInput{Action: "x", IdempotencyKey: "k"})
 	must(err)
-	_, err = h.DecideApproval(p.ID, "approve", time.Now())
+	_, err = h.DecideApproval(p.ID, "approve", time.Now)
 	must(err)
 	page, err := h.Inbox(b, nil, 10)
 	must(err)

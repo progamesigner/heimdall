@@ -188,7 +188,7 @@ func (a *API) Routes(mux *http.ServeMux) {
 		return a.Hub.UpdateAssignment(hub.Owner, in)
 	}))
 	route("POST /api/approvals/{id}/decide", input(200, func(id string, in struct{ Decision string }) (any, error) {
-		return a.Hub.DecideApproval(id, in.Decision, time.Now())
+		return a.Hub.DecideApproval(id, in.Decision, time.Now)
 	}))
 	// Raven's Rest still calls these two.
 	route("POST /api/questions/{id}/answer", input(200, func(id string, in struct{ Answer string }) (any, error) {

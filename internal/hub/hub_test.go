@@ -541,7 +541,7 @@ func TestBlockedWorkNeedsANoteAndReachesWhoeverGaveIt(t *testing.T) {
 func TestApprovalsExpireAndAreDecidedOnce(t *testing.T) {
 	h := newHub(t)
 	a := h.add("a")
-	p, err := h.RequestApproval(a, hub.ApprovalInput{Action: "send email", TTLMinutes: 5})
+	p, err := h.RequestApproval(a, hub.ApprovalInput{Action: "send email", Detail: "to Bob", TTLMinutes: 5})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -549,15 +549,15 @@ func TestApprovalsExpireAndAreDecidedOnce(t *testing.T) {
 	if len(h.Snapshot(later).NeedsYou) != 0 {
 		t.Fatal("an expired approval still needs the owner")
 	}
-	_, err = h.DecideApproval(p.ID, "approve", later)
+	_, err = h.DecideApproval(p.ID, "approve", func() time.Time { return later })
 	expect(t, "expired", err, "expired")
-	_, err = h.DecideApproval(p.ID, "maybe", time.Now())
+	_, err = h.DecideApproval(p.ID, "maybe", time.Now)
 	expect(t, "neither yes nor no", err, "invalid")
-	_, err = h.DecideApproval(p.ID, "deny", time.Now())
+	_, err = h.DecideApproval(p.ID, "deny", time.Now)
 	expect(t, "deny", err, "")
-	_, err = h.DecideApproval(p.ID, "approve", time.Now())
+	_, err = h.DecideApproval(p.ID, "approve", time.Now)
 	expect(t, "deciding twice", err, "conflict")
-	if got := h.last(a); got.Kind != "decision" || got.Content != "deny" || got.ApprovalID != p.ID || got.Action != "send email" {
+	if got := h.last(a); got.Kind != "decision" || got.Content != "deny" || got.ApprovalID != p.ID || got.Action != "send email" || got.Detail != "to Bob" {
 		t.Fatalf("decision %+v", got)
 	}
 }
@@ -795,7 +795,7 @@ func TestRemovalLeavesNothingStuckWithTheOwner(t *testing.T) {
 		t.Fatal("ended a question twice")
 	}
 	expect(t, "notice", h.Dismiss(notice), "")
-	_, err = h.DecideApproval(approval.ID, "deny", time.Now())
+	_, err = h.DecideApproval(approval.ID, "deny", time.Now)
 	expect(t, "approval", err, "")
 	_, err = h.UpdateAssignment(hub.Owner, hub.AssignmentUpdate{AssignmentID: work, Status: "cancelled"})
 	expect(t, "failed work", err, "")

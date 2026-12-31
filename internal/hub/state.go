@@ -546,6 +546,7 @@ type Item struct {
 	Assignment   *AssignmentRef `json:"assignment,omitempty"`
 	ApprovalID   string         `json:"approvalId,omitempty"`
 	Action       string         `json:"action,omitempty"`
+	Detail       string         `json:"detail,omitempty"`
 	Acked        bool           `json:"acked"`
 }
 
@@ -558,7 +559,7 @@ func (s *state) item(e *entry, reader string) Item {
 		it.AssignmentID, it.Title, it.Content = about.ID, about.Title, about.Description
 		return it
 	case e.approval != nil:
-		it.ApprovalID, it.Action = e.approval.ID, e.approval.Action
+		it.ApprovalID, it.Action, it.Detail = e.approval.ID, e.approval.Action, e.approval.Detail
 		if id := e.approval.AssignmentID; id != "" {
 			about = s.assignments[id]
 		}

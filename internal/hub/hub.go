@@ -1029,7 +1029,7 @@ func (h *Hub) approval(id string) Approval {
 	return *h.state.approvals[id]
 }
 
-func (h *Hub) DecideApproval(id, decision string, now time.Time) (Approval, error) {
+func (h *Hub) DecideApproval(id, decision string, now func() time.Time) (Approval, error) {
 	err := h.commit(Owner, func(s *state) (string, *Data, error) {
 		p := s.approvals[id]
 		switch {
@@ -1037,7 +1037,7 @@ func (h *Hub) DecideApproval(id, decision string, now time.Time) (Approval, erro
 			return "", nil, fail("not_found", "no approval %s", id)
 		case p.Decision != "":
 			return "", nil, fail("conflict", "approval %s was already decided", id)
-		case !p.ExpiresAt.After(now):
+		case !p.ExpiresAt.After(now()):
 			return "", nil, fail("expired", "approval %s expired", id)
 		case decision != "approve" && decision != "deny":
 			return "", nil, fail("invalid", "decision must be approve or deny")
