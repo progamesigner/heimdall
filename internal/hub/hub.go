@@ -503,8 +503,9 @@ func (h *Hub) Snapshot(now time.Time) Snapshot {
 	for id, box := range s.inboxes {
 		unacked[id] = box.unacked
 	}
+	older := slices.DeleteFunc(slices.Clone(s.ownerMessages), func(m *Message) bool { return slices.Contains(s.recentMessages, m) })
 	return Snapshot{Seq: s.seq, AgentNames: names, NeedsYou: s.needsYou(now), Unacked: unacked,
-		Assignments: s.recentAssignments.newestFirst(), Messages: s.recentMessages.newestFirst(), Approvals: s.recentApprovals.newestFirst()}
+		Assignments: s.recentAssignments.newestFirst(), Messages: append(s.recentMessages.newestFirst(), older.newestFirst()...), Approvals: s.recentApprovals.newestFirst()}
 }
 
 // ---- agents, managed by the owner ----

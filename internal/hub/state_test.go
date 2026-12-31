@@ -88,11 +88,12 @@ func TestSnapshotWindow(t *testing.T) {
 		// The clock runs backwards here; order must follow the log.
 		at := time.Unix(int64(1000-i), 0)
 		s.apply(Ev{Seq: int64(2 * i), At: at, Type: "message.sent", Actor: "a", D: Data{ID: "M-" + strconv.Itoa(i), Kind: "question", To: []string{Owner}, Content: "?"}})
+		s.apply(Ev{Seq: int64(1000 + i), At: at, Type: "message.sent", Actor: "a", D: Data{ID: "M-" + strconv.Itoa(1000+i), Kind: "message", To: []string{"b"}, Content: "between agents"}})
 		s.apply(Ev{Seq: int64(2*i + 1), At: at, Type: "assignment.created", Actor: Owner, D: Data{ID: "T-" + strconv.Itoa(i), To: []string{"a"}}})
 	}
 	h := &Hub{state: s}
 	view := h.Snapshot(time.Time{})
-	if len(view.Messages) != 100 || view.Messages[0].ID != "M-250" || view.Messages[99].ID != "M-151" {
+	if m := view.Messages; len(m) != 150 || m[0].ID != "M-1250" || m[1].ID != "M-250" || m[99].ID != "M-201" || m[100].ID != "M-200" || m[149].ID != "M-151" {
 		t.Fatalf("%d messages", len(view.Messages))
 	}
 	if len(view.NeedsYou) != 250 || view.NeedsYou[0].ID != "M-1" {

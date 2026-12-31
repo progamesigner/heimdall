@@ -91,7 +91,7 @@ func TestRavensRestContract(t *testing.T) {
 	owner := []string{"@owner"}
 	q := id("send", map[string]any{"to": owner, "type": "question", "content": "Budget?", "options": []string{"low", "high"}})
 	p := id("request_approval", map[string]any{"action": "book"})
-	n := id("send", map[string]any{"to": owner, "type": "notice", "title": "Price drop"})
+	n := id("send", map[string]any{"to": owner, "type": "notice", "title": "Price drop", "content": "Now 90 USD"})
 	_, state := h.owner("GET", "/api/state", nil)
 	var needs []string
 	for _, x := range state["needsYou"].([]any) {
@@ -103,6 +103,9 @@ func TestRavensRestContract(t *testing.T) {
 	}
 	if got := strings.Join(needs, ", "); got != "question "+q+" Budget?, approval "+p+" book, notice "+n+" Price drop" {
 		t.Fatal(got)
+	}
+	if last := state["needsYou"].([]any)[2].(map[string]any); last["content"] != "Now 90 USD" {
+		t.Fatal(last)
 	}
 	r := state["residents"].([]any)[0].(map[string]any)
 	if r["id"] != h.agentID("grok") || r["name"] != "grok" || r["kind"] != "generic" || r["active"] != true || r["unacked"] != float64(1) ||

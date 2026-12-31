@@ -188,6 +188,7 @@ type state struct {
 	counters    map[string]int
 
 	recentMessages    recent[Message]
+	ownerMessages     recent[Message] // from or to the owner, so agents' talk cannot push them out
 	recentAssignments recent[Assignment]
 	recentApprovals   recent[Approval]
 }
@@ -308,6 +309,9 @@ func (s *state) apply(e Ev) {
 			URL: d.URL, ReplyTo: d.ReplyTo, AssignmentID: d.AssignmentID, CreatedAt: e.At}
 		s.messages[d.ID] = m
 		s.recentMessages.touch(m, 100)
+		if e.Actor == Owner || slices.Contains(d.To, Owner) {
+			s.ownerMessages.touch(m, 100)
+		}
 		original := s.messages[d.ReplyTo]
 		if original != nil {
 			original.RepliedBy = append(original.RepliedBy, e.Actor)
@@ -318,6 +322,9 @@ func (s *state) apply(e Ev) {
 		item.kind, item.message = d.Kind, m
 		if slices.Contains(d.To, Owner) {
 			n := Need{order: e.Seq, ID: d.ID, From: e.Actor, Text: cmp.Or(d.Title, d.Content), At: e.At, AssignmentID: d.AssignmentID, Options: d.Options}
+			if d.Title != "" {
+				n.Content = d.Content
+			}
 			switch {
 			case d.Kind == "question":
 				n.Kind = "question"
@@ -625,6 +632,7 @@ type Need struct {
 	ID           string    `json:"id"`
 	From         string    `json:"from"`
 	Text         string    `json:"text"`
+	Content      string    `json:"content,omitempty"` // what Text leaves out when it is a title
 	At           time.Time `json:"at"`
 	AssignmentID string    `json:"assignmentId,omitempty"`
 	Options      []string  `json:"options,omitempty"`
