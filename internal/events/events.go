@@ -19,6 +19,9 @@ import (
 	"strings"
 	"time"
 
+	pg "github.com/go-jet/jet/v2/postgres"
+
+	"github.com/progamesigner/heimdall/internal/db/heimdall/public/table"
 	"github.com/progamesigner/heimdall/internal/hub"
 	"github.com/progamesigner/heimdall/internal/inflight"
 	"github.com/progamesigner/heimdall/internal/jsonrpc"
@@ -88,7 +91,7 @@ func New(h *hub.Hub, db *sql.DB, log *slog.Logger, opts Options) *Events {
 func (ev *Events) Start()  { ev.wg.Start(ev.log, ev.hub.Changed, ev.claim) }
 func (ev *Events) Stop()   { ev.wg.Stop() }
 func (ev *Events) Wait()   { ev.wg.Wait() }
-func (ev *Events) Settle() { inflight.Idle(ev.db, "delivery") }
+func (ev *Events) Settle() { inflight.Idle(ev.db, table.Delivery) }
 
 func (ev *Events) List() map[string]any { return map[string]any{"events": eventTypes} }
 
@@ -195,8 +198,10 @@ func (ev *Events) Subscribe(ctx context.Context, agent string, p Params) (map[st
 		return nil, err
 	}
 	s := sub{id: subID(agent, d.URL, p.Name, p.Arguments), agent: agent, name: p.Name, url: d.URL, secret: d.Secret}
-	var one int
-	err := ev.db.QueryRowContext(ctx, `SELECT 1 FROM verified_callback WHERE agent = $1 AND url = $2`, agent, d.URL).Scan(&one)
+	var verified string
+	v := table.VerifiedCallback
+	query, args := pg.SELECT(v.Agent).FROM(v).WHERE(v.Agent.EQ(pg.String(agent)).AND(v.URL.EQ(pg.String(d.URL)))).Sql()
+	err := ev.db.QueryRowContext(ctx, query, args...).Scan(&verified)
 	needsVerification := errors.Is(err, sql.ErrNoRows)
 	if needsVerification {
 		if err := ev.verify(ctx, s); err != nil {
@@ -212,12 +217,15 @@ func (ev *Events) Subscribe(ctx context.Context, agent string, p Params) (map[st
 	expires := time.Now().Add(ttl).UTC().Truncate(time.Millisecond)
 	if err := ev.hub.WhileLive(agent, func(tx *sql.Tx) error {
 		if needsVerification {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO verified_callback (agent, url, verified_at) VALUES ($1, $2, $3) ON CONFLICT (agent, url) DO UPDATE SET verified_at = excluded.verified_at`, agent, d.URL, time.Now()); err != nil {
+			if _, err := v.INSERT(v.Agent, v.URL, v.VerifiedAt).VALUES(agent, d.URL, time.Now()).
+				ON_CONFLICT(v.Agent, v.URL).DO_UPDATE(pg.SET(v.VerifiedAt.SET(v.EXCLUDED.VerifiedAt))).ExecContext(ctx, tx); err != nil {
 				return err
 			}
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO event_sub (id, agent, name, url, secret, expires_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO UPDATE SET secret = excluded.secret, expires_at = excluded.expires_at`,
-			s.id, agent, s.name, s.url, s.secret, expires)
+		sub := table.EventSub
+		_, err := sub.INSERT(sub.ID, sub.Agent, sub.Name, sub.URL, sub.Secret, sub.ExpiresAt).
+			VALUES(s.id, agent, s.name, s.url, s.secret, expires).ON_CONFLICT(sub.ID).
+			DO_UPDATE(pg.SET(sub.Secret.SET(sub.EXCLUDED.Secret), sub.ExpiresAt.SET(sub.EXCLUDED.ExpiresAt))).ExecContext(ctx, tx)
 		return err
 	}); err != nil {
 		return nil, err
@@ -250,13 +258,16 @@ func (ev *Events) Unsubscribe(ctx context.Context, agent string, p Params) (map[
 	if err := checkName(p.Name); err != nil {
 		return nil, err
 	}
-	_, err := ev.db.ExecContext(ctx, `DELETE FROM event_sub WHERE agent = $1 AND name = $2 AND url = $3`, agent, p.Name, p.Delivery.URL)
+	sub := table.EventSub
+	_, err := sub.DELETE().WHERE(sub.Agent.EQ(pg.String(agent)).AND(sub.Name.EQ(pg.String(p.Name))).AND(sub.URL.EQ(pg.String(p.Delivery.URL)))).ExecContext(ctx, ev.db)
 	return map[string]any{}, err
 }
 
 // Subscribers reads all active subscriptions at the same instant for the owner view.
 func (ev *Events) Subscribers(now time.Time) (map[string]bool, error) {
-	rows, err := ev.db.Query("SELECT DISTINCT agent FROM event_sub WHERE expires_at > $1", now)
+	sub := table.EventSub
+	query, args := pg.SELECT(sub.Agent).DISTINCT().FROM(sub).WHERE(sub.ExpiresAt.GT(pg.TimestampzT(now))).Sql()
+	rows, err := ev.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -275,7 +286,8 @@ func (ev *Events) Subscribers(now time.Time) (map[string]bool, error) {
 // Subscribed reports whether the agent has a live subscription.
 func (ev *Events) Subscribed(agent string) bool {
 	var n int
-	_ = ev.db.QueryRow(`SELECT COUNT(*) FROM event_sub WHERE agent = $1 AND expires_at > $2`, agent, time.Now()).Scan(&n)
+	sub := table.EventSub
+	_ = store.Row(ev.db, pg.SELECT(pg.COUNT(sub.ID)).FROM(sub).WHERE(sub.Agent.EQ(pg.String(agent)).AND(sub.ExpiresAt.GT(pg.TimestampzT(time.Now()))))).Scan(&n)
 	return n > 0
 }
 
@@ -285,23 +297,24 @@ func (ev *Events) claim() (func() error, time.Duration, error) {
 	var lease *time.Time
 	var attempt int
 	var delay int64
-	err := ev.db.QueryRow(`WITH job AS (
-    SELECT sub, seq, attempt, coalesce(lease, now()) AS due
-    FROM delivery ORDER BY due, seq LIMIT 1 FOR UPDATE SKIP LOCKED
- ), claimed AS (
-    UPDATE delivery d SET lease = clock_timestamp() + interval '1 minute'
-    FROM job WHERE d.sub = job.sub AND d.seq = job.seq AND job.due <= now()
-    RETURNING d.lease
- )
- SELECT s.id, s.agent, s.name, s.url, s.secret, job.seq, job.attempt, (SELECT lease FROM claimed),
-    ceil(extract(epoch FROM job.due - now()) * 1000000)::bigint
- FROM job JOIN event_sub s ON s.id = job.sub`).Scan(&s.id, &s.agent, &s.name, &s.url, &s.secret, &seq, &attempt, &lease, &delay)
+	d, subs := table.Delivery, table.EventSub
+	due := pg.TimestampzExp(pg.COALESCE(d.Lease, pg.NOW()))
+	job := pg.CTE("job").AS(pg.SELECT(d.Sub, d.Seq, d.Attempt, due.AS("due")).FROM(d).
+		ORDER_BY(due.ASC(), d.Seq.ASC()).LIMIT(1).FOR(pg.UPDATE().SKIP_LOCKED()))
+	at := pg.TimestampzColumn("due").From(job)
+	claimed := pg.CTE("claimed").AS(d.UPDATE(d.Lease).SET(inflight.Deadline(time.Minute)).FROM(job).
+		WHERE(d.Sub.EQ(d.Sub.From(job)).AND(d.Seq.EQ(d.Seq.From(job))).AND(at.LT_EQ(pg.NOW()))).RETURNING(d.Lease))
+	stmt := pg.WITH(job, claimed)(pg.SELECT(subs.ID, subs.Agent, subs.Name, subs.URL, subs.Secret, d.Seq.From(job), d.Attempt.From(job),
+		pg.SELECT(d.Lease.From(claimed)).FROM(claimed), inflight.Delay(at)).
+		FROM(job.INNER_JOIN(subs, subs.ID.EQ(d.Sub.From(job)))))
+	err := store.Row(ev.db, stmt).Scan(&s.id, &s.agent, &s.name, &s.url, &s.secret, &seq, &attempt, &lease, &delay)
 	if err != nil {
 		return nil, 0, err
 	}
 	if lease == nil {
 		return nil, time.Duration(delay) * time.Microsecond, nil
 	}
+	owned := d.Sub.EQ(pg.String(s.id)).AND(d.Seq.EQ(pg.Int64(seq))).AND(d.Lease.EQ(pg.TimestampzT(*lease)))
 	return func() error {
 		if err := ev.hub.Sync(context.Background()); err != nil {
 			return err
@@ -318,12 +331,11 @@ func (ev *Events) claim() (func() error, time.Duration, error) {
 		status, _ := ev.post(context.Background(), s, occ["eventId"].(string), occ)
 		ok := status >= http.StatusOK && status < http.StatusMultipleChoices
 		if !ok && status != http.StatusGone && status != http.StatusRequestEntityTooLarge && attempt < 4 {
-			_, err = ev.db.Exec(`UPDATE delivery SET attempt=attempt+1,lease=clock_timestamp()+$4 * interval '1 microsecond'
- WHERE sub=$1 AND seq=$2 AND lease=$3`, s.id, seq, *lease, ev.opts.Backoff(attempt).Microseconds())
+			_, err = d.UPDATE(d.Attempt, d.Lease).SET(d.Attempt.ADD(pg.Int(1)), inflight.Deadline(ev.opts.Backoff(attempt))).WHERE(owned).Exec(ev.db)
 			return err
 		}
 		return ev.hub.RecordWake(s.agent, "mcp_events", ok, "HTTP "+strconv.Itoa(status), func(tx *sql.Tx) error {
-			res, err := tx.Exec("DELETE FROM delivery WHERE sub=$1 AND seq=$2 AND lease=$3", s.id, seq, *lease)
+			res, err := d.DELETE().WHERE(owned).Exec(tx)
 			if err != nil {
 				return err
 			}
@@ -331,7 +343,7 @@ func (ev *Events) claim() (func() error, time.Duration, error) {
 				return sql.ErrNoRows
 			}
 			if status == http.StatusGone {
-				_, err = tx.Exec("DELETE FROM event_sub WHERE id=$1", s.id)
+				_, err = subs.DELETE().WHERE(subs.ID.EQ(pg.String(s.id))).Exec(tx)
 			}
 			return err
 		})
@@ -367,7 +379,8 @@ func (ev *Events) Cleanup(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, "DELETE FROM event_sub WHERE expires_at <= $1", time.Now()); err != nil {
+	sub := table.EventSub
+	if _, err := sub.DELETE().WHERE(sub.ExpiresAt.LT_EQ(pg.TimestampzT(time.Now()))).ExecContext(ctx, tx); err != nil {
 		return err
 	}
 	return tx.Commit()

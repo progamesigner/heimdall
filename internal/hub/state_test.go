@@ -13,7 +13,7 @@ import (
 // Live and replayed state must agree for every event type.
 func TestReplayRebuildsTheLiveState(t *testing.T) {
 	ctx := t.Context()
-	st, err := store.Open(ctx, testpg.URL(t))
+	st, err := store.Open(testpg.URL(t))
 	if err != nil {
 		t.Fatal(err)
 	}

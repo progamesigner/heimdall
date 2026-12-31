@@ -6,17 +6,19 @@ For example, ask a ChatGPT dot to compare two trip plans. It can ask you which d
 
 ## Try one task
 
-You'll need Go 1.27.5, OpenSSL, a local PostgreSQL server with the `createdb` command and an assistant that supports MCP over HTTP. For a cloud assistant, set up an HTTPS reverse proxy to `127.0.0.1:7841` and replace the example host below. **Keep port 7842 private.** It controls all agents and everything they send.
+You'll need Go 1.27.5, OpenSSL, a local PostgreSQL server with the `createdb` command and an assistant that supports MCP over HTTP. For a cloud assistant, set up an HTTPS reverse proxy to `127.0.0.1:7841` and replace the example host in `heimdall.yaml` and the connector URL. **Keep port 7842 private.** It controls all agents and everything they send.
 
 ```sh
 createdb heimdall
 export HEIMDALL_DATABASE_URL=postgres:///heimdall
 export HEIMDALL_OWNER_TOKEN="$(openssl rand -hex 32)"
+cp heimdall.example.yaml heimdall.yaml
+DATABASE_URL="$HEIMDALL_DATABASE_URL" go tool dbmate --migrations-dir migrations --no-dump-schema --migration-lock migrate
 go build -o heimdall ./cmd/heimdall
-./heimdall serve -public-url https://heimdall.example.com &
+./heimdall serve &
 ```
 
-1. In your [assistant's connector settings](docs/assistants.md), add `https://heimdall.example.com/mcp` and choose OAuth.
+1. In your [assistant's connector settings](docs/assistants.md), add `https://heimdall.example.org/mcp` and choose OAuth.
 2. Check the client and destination on the consent page. In the same terminal, replace `REQUEST_CODE` with the full `ar_…` request ID in your browser. Keep the page open until it returns to the assistant.
 
    ```sh
@@ -27,6 +29,18 @@ go build -o heimdall ./cmd/heimdall
 3. Ask the assistant to call `whoami` and `inbox`, then report the result with `assignment_update`. Run `./heimdall state` to see the result.
 
 Once that works, [set up automatic delivery](docs/assistants.md) if your assistant supports it. Connecting a tool alone doesn't start background work.
+
+## Upgrade from v0.3.1
+
+Copy [heimdall.example.yaml](heimdall.example.yaml) to `heimdall.yaml` or set `HEIMDALL_CONFIG_FILE` to its location. Move the listener addresses, public URL and log level into the file. Keep the same owner token and database URL in the environment. If PostgreSQL runs without TLS, include `sslmode=disable` in the URL. Start the server with `heimdall serve` without flags.
+
+On a v0.3.1 database, mark the existing schema as applied before running dbmate. You can repeat this command if dbmate already tried to create the schema. Skip this step on a new database.
+
+```sh
+psql "$HEIMDALL_DATABASE_URL" -c "CREATE TABLE IF NOT EXISTS schema_migrations (version varchar PRIMARY KEY); INSERT INTO schema_migrations VALUES ('20261231000000') ON CONFLICT DO NOTHING"
+```
+
+Run the dbmate command above before each replica starts. Keep `schema_version` so v0.3.1 replicas can run during rollout or rollback.
 
 ## The nine tools
 

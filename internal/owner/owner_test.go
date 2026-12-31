@@ -45,7 +45,7 @@ func TestPublicOldSnapshotDoesNotUseSameNameReplacement(t *testing.T) {
 
 func newAPI(t testing.TB) (*API, *store.Store) {
 	t.Helper()
-	st, err := store.Open(t.Context(), testpg.URL(t))
+	st, err := store.Open(testpg.URL(t))
 	if err != nil {
 		t.Fatal(err)
 	}

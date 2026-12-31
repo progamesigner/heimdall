@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"log/slog"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -12,6 +13,7 @@ import (
 	"github.com/progamesigner/heimdall/internal/hub"
 	"github.com/progamesigner/heimdall/internal/server"
 	"github.com/progamesigner/heimdall/internal/testpg"
+	"github.com/progamesigner/heimdall/internal/wake"
 )
 
 func pair(t *testing.T, opts ...opt) (*harness, *harness) {
@@ -142,7 +144,8 @@ func TestReplicaOAuth(t *testing.T) {
 func TestReplicaWake(t *testing.T) {
 	rx := newReceiver(t, nil)
 	dsn := testpg.URL(t)
-	same := func(c *server.Config) { c.DatabaseURL = dsn; c.Wake.Debounce = 300 * time.Millisecond }
+	opts := wake.Options{AllowInsecure: true, Debounce: 300 * time.Millisecond, Retries: 1}
+	same := func(c *server.Config) { c.DatabaseURL = dsn; c.Wake = opts }
 	a, b := start(t, same), start(t, same)
 	tok := addAgent(t, a, "app", &hub.Wake{Type: "webhook", URL: rx.URL, Bearer: "old"})
 	if b.rpc(tok, "tools/list", nil).Status != http.StatusOK {
@@ -151,8 +154,13 @@ func TestReplicaWake(t *testing.T) {
 	if _, err := a.Hub.UpdateAgent("@app", hub.AgentInput{Wake: &hub.Wake{Type: "webhook", URL: rx.URL, Bearer: "new"}}); err != nil {
 		t.Fatal(err)
 	}
+	// Both assignments must be queued before either replica can claim the burst.
+	a.Waker.Stop()
+	b.Waker.Stop()
 	a.assign("app", "one")
 	b.assign("app", "two")
+	a.Waker = wake.New(a.Hub, slog.Default(), opts)
+	b.Waker = wake.New(b.Hub, slog.Default(), opts)
 	b.Waker.Idle()
 	if got := rx.all(); len(got) != 1 || got[0].Header.Get("Authorization") != "Bearer new" || got[0].JSON["unacked"] != float64(2) {
 		t.Fatal("unexpected wake", len(got))

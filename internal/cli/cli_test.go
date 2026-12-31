@@ -1,7 +1,7 @@
-package main
+package cli
 
 import (
-	"bufio"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,16 +18,26 @@ import (
 func TestOwnerTokenEnvironment(t *testing.T) {
 	switch os.Getenv("HEIMDALL_TEST_CLI") {
 	case "serve":
-		if err := run([]string{"serve", "-public", "127.0.0.1:0", "-owner", "127.0.0.1:0"}); err != nil {
+		if err := Run([]string{"serve"}, "dev"); err != nil {
 			t.Fatal(err)
 		}
 		os.Exit(0)
 	case "state":
-		if err := run([]string{"state"}); err != nil {
+		if err := Run([]string{"state"}, "dev"); err != nil {
 			t.Fatal(err)
 		}
 		os.Exit(0)
 	}
+	path := t.TempDir() + "/heimdall.yaml"
+	if err := os.WriteFile(path, []byte(`version: 1
+database_url: ${HEIMDALL_DATABASE_URL}
+owner_token: ${HEIMDALL_OWNER_TOKEN}
+public_addr: 127.0.0.1:0
+owner_addr: 127.0.0.1:0
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HEIMDALL_CONFIG_FILE", path)
 	t.Setenv("HEIMDALL_DATABASE_URL", testpg.URL(t))
 	t.Setenv("HEIMDALL_OWNER_TOKEN", "test")
 	helper := func(command string) *exec.Cmd {
@@ -46,16 +56,9 @@ func TestOwnerTokenEnvironment(t *testing.T) {
 	t.Cleanup(func() { _ = cmd.Process.Signal(syscall.SIGTERM); _ = cmd.Wait() })
 	ready := make(chan string, 1)
 	go func() {
-		scanner := bufio.NewScanner(stderr)
-		for scanner.Scan() {
-			for _, field := range strings.Fields(scanner.Text()) {
-				if strings.HasPrefix(field, "owner=") {
-					ready <- strings.TrimSuffix(strings.TrimPrefix(field, "owner="), "/api")
-					return
-				}
-			}
-		}
-		ready <- ""
+		var entry struct{ Owner string }
+		_ = json.NewDecoder(stderr).Decode(&entry)
+		ready <- strings.TrimSuffix(entry.Owner, "/api")
 	}()
 	select {
 	case ownerURL := <-ready:
@@ -103,14 +106,14 @@ func TestCLIRequests(t *testing.T) {
 		"connect|deny|req":                          `POST /api/connections/requests/req/deny`,
 		"connect|revoke|grant":                      `DELETE /api/connections/grant`,
 	} {
-		if err := run(strings.Split(args, "|")); err != nil || got != want {
+		if err := Run(strings.Split(args, "|"), "dev"); err != nil || got != want {
 			t.Errorf("%s:\n got %s\nwant %s (%v)", args, got, want, err)
 		}
 	}
 	got = ""
 	// A script that still calls an unknown command must fail, not print help and succeed.
 	for _, args := range []string{"dispatch|@muse|x", "resident|add|x", "agent|add|x|-wake|{", "agent|frob|x", "reply|M-1", "assign|@muse"} {
-		if err := run(strings.Split(args, "|")); err == nil || got != "" {
+		if err := Run(strings.Split(args, "|"), "dev"); err == nil || got != "" {
 			t.Errorf("%s: err %v, sent %q", args, err, got)
 		}
 	}
@@ -123,5 +126,18 @@ func TestCLIShowsNamesNextToIDs(t *testing.T) {
 	m := state["messages"].([]any)[0].(map[string]any)
 	if m["fromName"] != "Muse" || m["toName"] != "Duet, owner" || m["from"] != "id-a" {
 		t.Fatal(m)
+	}
+}
+
+func TestInvalidConfig(t *testing.T) {
+	path := t.TempDir() + "/heimdall.yaml"
+	t.Setenv("HEIMDALL_CONFIG_FILE", path)
+	for _, data := range []string{"owner_addr: localhost", "version: 2", "version: 1\ninvalid: true", "version: 1\nowner_token: ${HEIMDALL_UNSET_TEST_TOKEN}"} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), path) {
+			t.Errorf("config %q: %v", data, err)
+		}
 	}
 }

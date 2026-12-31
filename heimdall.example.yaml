@@ -1,0 +1,7 @@
+version: 1
+database_url: ${HEIMDALL_DATABASE_URL}
+owner_token: ${HEIMDALL_OWNER_TOKEN}
+public_addr: 127.0.0.1:7841
+owner_addr: 127.0.0.1:7842
+public_url: https://heimdall.example.org
+log_level: info

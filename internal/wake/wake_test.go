@@ -39,7 +39,7 @@ func TestRestartRestoresPendingWake(t *testing.T) {
 			ctx := context.Background()
 			dsn := testpg.URL(t)
 			log := slog.New(slog.NewTextHandler(io.Discard, nil))
-			st, err := store.Open(ctx, dsn)
+			st, err := store.Open(dsn)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -76,7 +76,7 @@ func TestRestartRestoresPendingWake(t *testing.T) {
 			if err := st.Close(); err != nil {
 				t.Fatal(err)
 			}
-			st, err = store.Open(ctx, dsn)
+			st, err = store.Open(dsn)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -119,7 +119,7 @@ func TestRestartRestoresPendingWake(t *testing.T) {
 
 func newWaker(t *testing.T, opts ...Options) *Waker {
 	t.Helper()
-	st, err := store.Open(context.Background(), testpg.URL(t))
+	st, err := store.Open(testpg.URL(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -5,20 +5,27 @@ package store
 import (
 	"context"
 	"database/sql"
-	"embed"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"time"
 
+	pg "github.com/go-jet/jet/v2/postgres"
 	_ "github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/progamesigner/heimdall/internal/db/heimdall/public/table"
 )
 
-//go:embed schema.sql
-var schema string
+//go:generate go tool jet -dsn=$DATABASE_URL -path=../db -skip-model -ignore-tables=schema_migrations
 
-//go:embed migrations/*.sql
-var migrations embed.FS
+func init() {
+	// Resolve tables through the connection's search_path.
+	table.UseSchema("")
+}
+
+func Row(db interface{ QueryRow(string, ...any) *sql.Row }, stmt pg.Statement) *sql.Row {
+	query, args := stmt.Sql()
+	return db.QueryRow(query, args...)
+}
 
 // Event is one row of the log.
 type Event struct {
@@ -33,21 +40,16 @@ type Store struct {
 	db *sql.DB
 }
 
-func Open(ctx context.Context, dsn string) (*Store, error) {
+func Open(dsn string) (*Store, error) {
 	if dsn == "" {
-		return nil, errors.New("HEIMDALL_DATABASE_URL is required")
+		return nil, errors.New("database_url is required")
 	}
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(10)
-	s := &Store{db: db}
-	if err := s.prepare(ctx); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	return s, nil
+	return &Store{db: db}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -55,70 +57,17 @@ func (s *Store) Close() error { return s.db.Close() }
 // DB is for the side tables (subscriptions, OAuth); the event log goes through AppendTx.
 func (s *Store) DB() *sql.DB { return s.db }
 
-// Begin serializes commands through commit, including sequence allocation and schema creation.
+// Begin serializes commands through commit, including sequence allocation.
 func Begin(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
-	return begin(ctx, db, false)
-}
-
-func begin(ctx context.Context, db *sql.DB, migrating bool) (*sql.Tx, error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, err
-	}
-	if migrating {
-		if _, err := tx.ExecContext(ctx, "SET LOCAL lock_timeout = '3s'"); err != nil {
-			tx.Rollback()
-			return nil, err
-		}
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(current_schema()::regnamespace::oid::bigint)`); err != nil {
 		tx.Rollback()
 		return nil, err
 	}
 	return tx, nil
-}
-
-func (s *Store) prepare(ctx context.Context) error {
-	tx, err := begin(ctx, s.db, true)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var empty bool
-	if err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = current_schema()::regnamespace)`).Scan(&empty); err != nil {
-		return err
-	}
-	if empty {
-		if _, err := tx.ExecContext(ctx, schema+"INSERT INTO schema_version (version) VALUES (1)"); err != nil {
-			return err
-		}
-	}
-	// v0.2.0 requires version 1 and uses revision to invalidate the hub cache.
-	var version, applied int
-	if err := tx.QueryRowContext(ctx, `SELECT version, COALESCE((to_jsonb(v)->>'migration')::integer,0) FROM schema_version v`).Scan(&version, &applied); err != nil {
-		return err
-	}
-	files, err := migrations.ReadDir("migrations")
-	if err != nil {
-		return err
-	}
-	if applied < 0 || applied > len(files) || (applied < 3 && version != 1) || (applied >= 3 && version != 2) {
-		return fmt.Errorf("unsupported database schema version %d migration %d", version, applied)
-	}
-	for i := applied + 1; i <= len(files); i++ {
-		path := fmt.Sprintf("migrations/%03d.sql", i)
-		script, err := migrations.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, string(script)); err != nil {
-			return fmt.Errorf("%s: %w", path, err)
-		}
-		if _, err := tx.ExecContext(ctx, "UPDATE schema_version SET migration=$1", i); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
 }
 
 // WakeSecret holds the credentials a wake config needs; they live in a side table, not the log.
@@ -134,8 +83,11 @@ func AppendTx(ctx context.Context, tx *sql.Tx, typ, actor string, data any) (Eve
 	}
 	var seq int64
 	var at time.Time
-	err = tx.QueryRowContext(ctx, `INSERT INTO event(created_at,type,actor,data)
- VALUES (date_trunc('milliseconds',clock_timestamp()),$1,$2,$3) RETURNING seq,created_at`, typ, actor, string(raw)).Scan(&seq, &at)
+	e := table.Event
+	query, args := e.INSERT(e.CreatedAt, e.Type, e.Actor, e.Data).
+		VALUES(pg.DATE_TRUNC(pg.MILLISECOND, pg.Func("clock_timestamp")), typ, actor, string(raw)).
+		RETURNING(e.Seq, e.CreatedAt).Sql()
+	err = tx.QueryRowContext(ctx, query, args...).Scan(&seq, &at)
 	if err != nil {
 		return Event{}, err
 	}
@@ -144,21 +96,28 @@ func AppendTx(ctx context.Context, tx *sql.Tx, typ, actor string, data any) (Eve
 
 // SaveWakeSecret replaces an agent's wake credentials; empty ones need no row.
 func SaveWakeSecret(tx *sql.Tx, agent string, ws WakeSecret) error {
+	w := table.WakeSecret
 	if ws == (WakeSecret{}) {
-		_, err := tx.Exec(`DELETE FROM wake_secret WHERE agent = $1`, agent)
+		_, err := w.DELETE().WHERE(w.Agent.EQ(pg.String(agent))).Exec(tx)
 		return err
 	}
-	_, err := tx.Exec(`INSERT INTO wake_secret (agent, bearer, secret, token) VALUES ($1, $2, $3, $4) ON CONFLICT (agent) DO UPDATE SET bearer = excluded.bearer, secret = excluded.secret, token = excluded.token`, agent, ws.Bearer, ws.Secret, ws.Token)
+	_, err := w.INSERT(w.Agent, w.Bearer, w.Secret, w.Token).VALUES(agent, ws.Bearer, ws.Secret, ws.Token).
+		ON_CONFLICT(w.Agent).DO_UPDATE(pg.SET(w.Bearer.SET(w.EXCLUDED.Bearer), w.Secret.SET(w.EXCLUDED.Secret), w.Token.SET(w.EXCLUDED.Token))).Exec(tx)
 	return err
 }
 
 // Disconnect ends an agent's OAuth grants and forgets its callbacks and wake credentials.
 func Disconnect(tx *sql.Tx, agent string) error {
-	if _, err := tx.Exec(`UPDATE oauth_grant SET revoked_at = $1 WHERE agent = $2 AND revoked_at IS NULL`, time.Now(), agent); err != nil {
-		return err
-	}
-	for _, table := range []string{"event_sub", "verified_callback", "wake_secret", "wake"} {
-		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE agent = $1`, agent); err != nil {
+	g, sub, cb, secret, w := table.OAuthGrant, table.EventSub, table.VerifiedCallback, table.WakeSecret, table.Wake
+	id := pg.String(agent)
+	for _, stmt := range []pg.Statement{
+		g.UPDATE(g.RevokedAt).SET(time.Now()).WHERE(g.Agent.EQ(id).AND(g.RevokedAt.IS_NULL())),
+		sub.DELETE().WHERE(sub.Agent.EQ(id)),
+		cb.DELETE().WHERE(cb.Agent.EQ(id)),
+		secret.DELETE().WHERE(secret.Agent.EQ(id)),
+		w.DELETE().WHERE(w.Agent.EQ(id)),
+	} {
+		if _, err := stmt.Exec(tx); err != nil {
 			return err
 		}
 	}
@@ -167,7 +126,9 @@ func Disconnect(tx *sql.Tx, agent string) error {
 
 // WakeSecrets returns every stored wake secret by agent.
 func WakeSecrets(ctx context.Context, tx *sql.Tx) (map[string]WakeSecret, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT agent, bearer, secret, token FROM wake_secret`)
+	w := table.WakeSecret
+	query, args := pg.SELECT(w.Agent, w.Bearer, w.Secret, w.Token).FROM(w).Sql()
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -188,7 +149,9 @@ func WakeSecrets(ctx context.Context, tx *sql.Tx) (map[string]WakeSecret, error)
 func Replay(ctx context.Context, db interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }, seq int64, visit func(Event) error) error {
-	rows, err := db.QueryContext(ctx, `SELECT seq, created_at, type, actor, data FROM event WHERE seq > $1 ORDER BY seq`, seq)
+	e := table.Event
+	query, args := pg.SELECT(e.Seq, e.CreatedAt, e.Type, e.Actor, e.Data).FROM(e).WHERE(e.Seq.GT(pg.Int64(seq))).ORDER_BY(e.Seq.ASC()).Sql()
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}

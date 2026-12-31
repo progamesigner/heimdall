@@ -24,7 +24,7 @@ type fixture struct {
 
 func open(t *testing.T, dsn string) *fixture {
 	t.Helper()
-	st, err := store.Open(context.Background(), dsn)
+	st, err := store.Open(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}

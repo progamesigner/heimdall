@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	pg "github.com/go-jet/jet/v2/postgres"
 )
 
 type Group struct {
@@ -55,10 +57,20 @@ func (g *Group) Start(log *slog.Logger, changed func() <-chan struct{}, claim fu
 func (g *Group) Stop() { g.cancel() }
 func (g *Group) Wait() { g.wg.Wait() }
 
-func Idle(db *sql.DB, table string) {
+func Deadline(delay time.Duration) pg.TimestampzExpression {
+	return pg.TimestampzExp(pg.Func("clock_timestamp")).ADD(pg.INTERVAL(float64(delay.Microseconds()), pg.MICROSECOND))
+}
+
+func Delay(due pg.TimestampzExpression) pg.Expression {
+	seconds := pg.EXTRACT(pg.EPOCH, due).SUB(pg.EXTRACT(pg.EPOCH, pg.NOW()))
+	return pg.CAST(pg.CEIL(seconds.MUL(pg.Float(1e6)))).AS_BIGINT()
+}
+
+func Idle(db *sql.DB, table pg.Table) {
+	query, args := pg.SELECT(pg.NOT(pg.EXISTS(pg.SELECT(pg.STAR).FROM(table)))).Sql()
 	for {
 		var empty bool
-		if err := db.QueryRow("SELECT NOT EXISTS (SELECT FROM " + table + ")").Scan(&empty); err != nil || empty {
+		if err := db.QueryRow(query, args...).Scan(&empty); err != nil || empty {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)

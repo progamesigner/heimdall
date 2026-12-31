@@ -20,7 +20,7 @@ import (
 
 func newHandler(t *testing.T) (*mcp.Handler, string) {
 	t.Helper()
-	st, err := store.Open(context.Background(), testpg.URL(t))
+	st, err := store.Open(testpg.URL(t))
 	if err != nil {
 		t.Fatal(err)
 	}

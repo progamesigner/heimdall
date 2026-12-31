@@ -28,6 +28,9 @@ import (
 	"sync"
 	"time"
 
+	pg "github.com/go-jet/jet/v2/postgres"
+
+	"github.com/progamesigner/heimdall/internal/db/heimdall/public/table"
 	"github.com/progamesigner/heimdall/internal/hub"
 	"github.com/progamesigner/heimdall/internal/netguard"
 	"github.com/progamesigner/heimdall/internal/store"
@@ -203,8 +206,10 @@ func (s *Server) Challenge(w http.ResponseWriter, r *http.Request, invalid bool)
 func (s *Server) Authenticate(r *http.Request, token string) (hub.Agent, bool, error) {
 	var id, resource string
 	var expires time.Time
-	err := s.db.QueryRowContext(r.Context(), `SELECT g.agent, g.resource, t.expires_at FROM oauth_token t JOIN oauth_grant g ON g.id = t.grant_id WHERE t.hash = $1 AND t.kind = 'access' AND g.revoked_at IS NULL`,
-		hash(token)).Scan(&id, &resource, &expires)
+	t, g := table.OAuthToken, table.OAuthGrant
+	query, args := pg.SELECT(g.Agent, g.Resource, t.ExpiresAt).FROM(t.INNER_JOIN(g, g.ID.EQ(t.GrantID))).
+		WHERE(t.Hash.EQ(pg.String(hash(token))).AND(t.Kind.EQ(pg.String("access"))).AND(g.RevokedAt.IS_NULL())).Sql()
+	err := s.db.QueryRowContext(r.Context(), query, args...).Scan(&id, &resource, &expires)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return hub.Agent{}, false, err
 	}
@@ -286,7 +291,10 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var n, recent int
-	if err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*), COUNT(*) FILTER (WHERE created_at > $1) FROM oauth_client`, now.Add(-time.Minute)).Scan(&n, &recent); err != nil {
+	c := table.OAuthClient
+	burst := pg.CASE().WHEN(c.CreatedAt.GT(pg.TimestampzT(now.Add(-time.Minute)))).THEN(c.ID)
+	query, args := pg.SELECT(pg.COUNT(c.ID), pg.COUNT(burst)).FROM(c).Sql()
+	if err := tx.QueryRowContext(r.Context(), query, args...).Scan(&n, &recent); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
@@ -306,8 +314,8 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		secretHash = hash(secret)
 	}
 	uris, _ := json.Marshal(in.RedirectURIs)
-	if _, err := tx.ExecContext(r.Context(), `INSERT INTO oauth_client (id, secret_hash, name, redirect_uris, created_at) VALUES ($1, $2, $3, $4, $5)`,
-		id, secretHash, name, string(uris), now); err != nil {
+	if _, err := c.INSERT(c.ID, c.SecretHash, c.Name, c.RedirectUris, c.CreatedAt).
+		VALUES(id, secretHash, name, string(uris), now).ExecContext(r.Context(), tx); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
@@ -341,7 +349,11 @@ func (s *Server) client(r *http.Request, id string) (client, error) {
 	}
 	var c client
 	var uris string
-	err := s.db.QueryRowContext(r.Context(), `SELECT id, name, redirect_uris, secret_hash FROM oauth_client WHERE id = $1 AND (created_at > $2 OR EXISTS (SELECT 1 FROM oauth_grant WHERE client_id = oauth_client.id))`, id, s.now().Add(-registrationTTL)).Scan(&c.ID, &c.Name, &uris, &c.secretHash)
+	clients, g := table.OAuthClient, table.OAuthGrant
+	hasGrant := pg.EXISTS(pg.SELECT(g.ID).FROM(g).WHERE(g.ClientID.EQ(clients.ID)))
+	query, args := pg.SELECT(clients.ID, clients.Name, clients.RedirectUris, clients.SecretHash).FROM(clients).
+		WHERE(clients.ID.EQ(pg.String(id)).AND(clients.CreatedAt.GT(pg.TimestampzT(s.now().Add(-registrationTTL))).OR(hasGrant))).Sql()
+	err := s.db.QueryRowContext(r.Context(), query, args...).Scan(&c.ID, &c.Name, &uris, &c.secretHash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return client{}, errors.New("unknown client_id")
 	}
@@ -514,28 +526,39 @@ func (s *Server) createRequest(r *Request) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM oauth_request WHERE expires<$1 AND (code_expires IS NULL OR code_expires<$1)`, s.now()); err != nil {
+	a := table.OAuthRequest
+	now := pg.TimestampzT(s.now())
+	if _, err := a.DELETE().WHERE(a.Expires.LT(now).AND(a.CodeExpires.IS_NULL().OR(a.CodeExpires.LT(now)))).Exec(tx); err != nil {
 		return err
 	}
-	_, err = tx.Exec(`INSERT INTO oauth_request (id, human_code, client_id, client_name, redirect_host, localhost,
- created_at, expires, status, redirect_uri, state, challenge, resource, issuer, csrf)
- VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`, r.ID, r.Code, r.ClientID, r.ClientName, r.RedirectHost, r.Localhost,
-		r.Created, r.Expires, r.Status, r.redirectURI, r.state, r.challenge, r.resource, r.issuer, r.csrf)
+	_, err = a.INSERT(a.ID, a.HumanCode, a.ClientID, a.ClientName, a.RedirectHost, a.Localhost,
+		a.CreatedAt, a.Expires, a.Status, a.RedirectURI, a.State, a.Challenge, a.Resource, a.Issuer, a.Csrf).
+		VALUES(r.ID, r.Code, r.ClientID, r.ClientName, r.RedirectHost, r.Localhost,
+			r.Created, r.Expires, r.Status, r.redirectURI, r.state, r.challenge, r.resource, r.issuer, r.csrf).Exec(tx)
 	if err != nil {
 		return err
 	}
 	return notify(tx)
 }
 
+func bumpRevision(tx *sql.Tx) error {
+	v := table.SchemaVersion
+	_, err := v.UPDATE(v.Revision).SET(v.Revision.ADD(pg.Int(1))).WHERE(pg.Bool(true)).Exec(tx)
+	return err
+}
+
 func notify(tx *sql.Tx) error {
-	if _, err := tx.Exec("UPDATE schema_version SET revision=revision+1"); err != nil {
+	if err := bumpRevision(tx); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-const requestQuery = `SELECT id, human_code, client_id, client_name, redirect_host, localhost, created_at, expires, status,
-redirect_uri,state,challenge,resource,issuer,csrf,COALESCE(nonce,'') FROM oauth_request`
+func requestQuery() pg.SelectStatement {
+	a := table.OAuthRequest
+	return pg.SELECT(a.ID, a.HumanCode, a.ClientID, a.ClientName, a.RedirectHost, a.Localhost, a.CreatedAt, a.Expires, a.Status,
+		a.RedirectURI, a.State, a.Challenge, a.Resource, a.Issuer, a.Csrf, pg.COALESCE(a.Nonce, pg.String(""))).FROM(a)
+}
 
 func scanRequest(row interface{ Scan(...any) error }) (Request, error) {
 	var r Request
@@ -545,11 +568,13 @@ func scanRequest(row interface{ Scan(...any) error }) (Request, error) {
 }
 
 func (s *Server) request(id string) (Request, error) {
-	return scanRequest(s.db.QueryRow(requestQuery+" WHERE id=$1", id))
+	return scanRequest(store.Row(s.db, requestQuery().WHERE(table.OAuthRequest.ID.EQ(pg.String(id)))))
 }
 
 func (s *Server) Pending() ([]Request, error) {
-	rows, err := s.db.Query(requestQuery+" WHERE status='pending' AND expires>=$1 ORDER BY created_at", s.now())
+	a := table.OAuthRequest
+	query, args := requestQuery().WHERE(a.Status.EQ(pg.String("pending")).AND(a.Expires.GT_EQ(pg.TimestampzT(s.now())))).ORDER_BY(a.CreatedAt.ASC()).Sql()
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -596,20 +621,20 @@ func (s *Server) Approve(id, agent, name string) error {
 	grant := random("gr_", 12)
 	now := s.now()
 	return s.hub.Grant(agent, name, func(tx *sql.Tx, as string) error {
-		res, err := tx.Exec(`UPDATE oauth_request SET status='approved',grant_id=$2,nonce=$3,expires=$4
- WHERE id=$1 AND status='pending' AND expires>=$5`, id, grant, random("", 32), now.Add(requestTTL), now)
+		a, g := table.OAuthRequest, table.OAuthGrant
+		res, err := a.UPDATE(a.Status, a.GrantID, a.Nonce, a.Expires).SET("approved", grant, random("", 32), now.Add(requestTTL)).
+			WHERE(a.ID.EQ(pg.String(id)).AND(a.Status.EQ(pg.String("pending"))).AND(a.Expires.GT_EQ(pg.TimestampzT(now)))).Exec(tx)
 		if err != nil {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return closed(id)
 		}
-		if _, err := tx.Exec(`INSERT INTO oauth_grant(id,client_id,client_name,redirect_host,agent,resource,created_at)
- VALUES ($1,$2,$3,$4,$5,$6,$7)`, grant, req.ClientID, req.ClientName, req.RedirectHost, as, req.resource, now); err != nil {
+		if _, err := g.INSERT(g.ID, g.ClientID, g.ClientName, g.RedirectHost, g.Agent, g.Resource, g.CreatedAt).
+			VALUES(grant, req.ClientID, req.ClientName, req.RedirectHost, as, req.resource, now).Exec(tx); err != nil {
 			return err
 		}
-		_, err = tx.Exec("UPDATE schema_version SET revision=revision+1")
-		return err
+		return bumpRevision(tx)
 	})
 }
 
@@ -631,7 +656,9 @@ func (s *Server) target(id string) (string, error) {
 	mac := hmac.New(sha256.New, []byte(s.cfg.OwnerToken))
 	fmt.Fprintf(mac, "heimdall/oauth/authorization-code/v1/%s/%s", id, req.nonce)
 	code := "rac_" + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:24])
-	if _, err := s.db.Exec(`UPDATE oauth_request SET code_hash=$2,code_expires=$3 WHERE id=$1 AND code_hash IS NULL`, id, hash(code), s.now().Add(codeTTL)); err != nil {
+	a := table.OAuthRequest
+	if _, err := a.UPDATE(a.CodeHash, a.CodeExpires).SET(hash(code), s.now().Add(codeTTL)).
+		WHERE(a.ID.EQ(pg.String(id)).AND(a.CodeHash.IS_NULL())).Exec(s.db); err != nil {
 		return "", err
 	}
 	u, _ := url.Parse(req.redirectURI)
@@ -657,9 +684,11 @@ func (s *Server) reject(id string, limit int) (bool, error) {
 	}
 	defer tx.Rollback()
 	var denied bool
-	err = tx.QueryRow(`UPDATE oauth_request SET attempts=attempts+1,
- status=CASE WHEN attempts+1 >= $2 THEN 'denied' ELSE status END
- WHERE id=$1 AND status='pending' RETURNING status='denied'`, id, limit).Scan(&denied)
+	a := table.OAuthRequest
+	attempts := a.Attempts.ADD(pg.Int(1))
+	status := pg.CASE().WHEN(attempts.GT_EQ(pg.Int(int64(limit)))).THEN(pg.String("denied")).ELSE(a.Status)
+	err = store.Row(tx, a.UPDATE(a.Attempts, a.Status).SET(attempts, status).
+		WHERE(a.ID.EQ(pg.String(id)).AND(a.Status.EQ(pg.String("pending")))).RETURNING(a.Status.EQ(pg.String("denied")))).Scan(&denied)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, closed(id)
 	}
@@ -807,7 +836,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	}
 	if terr != nil {
 		if terr.revokeGrant != "" {
-			_, err = tx.Exec("UPDATE oauth_grant SET revoked_at=$1 WHERE id=$2 AND revoked_at IS NULL", s.now(), terr.revokeGrant)
+			_, err = revokeGrant(terr.revokeGrant, s.now()).Exec(tx)
 		}
 		if err != nil || tx.Commit() != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
@@ -818,9 +847,11 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	}
 	access, refreshTok := random("rat_", 32), random("rrt_", 32)
 	now := s.now()
-	_, err1 := tx.Exec(`INSERT INTO oauth_token (hash, grant_id, kind, expires_at) VALUES ($1, $2, 'access', $3)`, hash(access), grant, now.Add(accessTTL))
-	_, err2 := tx.Exec(`INSERT INTO oauth_token (hash, grant_id, kind, expires_at) VALUES ($1, $2, 'refresh', $3)`, hash(refreshTok), grant, now.Add(refreshTTL))
-	if err := errors.Join(err1, err2); err != nil {
+	t := table.OAuthToken
+	_, err = t.INSERT(t.Hash, t.GrantID, t.Kind, t.ExpiresAt).
+		VALUES(hash(access), grant, "access", now.Add(accessTTL)).
+		VALUES(hash(refreshTok), grant, "refresh", now.Add(refreshTTL)).Exec(tx)
+	if err != nil {
 		s.log.Error("store tokens", "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
@@ -841,11 +872,12 @@ func (s *Server) exchangeCode(tx *sql.Tx, c client, f url.Values) (string, *toke
 	invalid := &tokenError{status: http.StatusBadRequest, code: "invalid_grant", desc: "the code is invalid, expired or used"}
 	failure := &tokenError{status: http.StatusInternalServerError, code: "server_error"}
 	now := s.now()
-	if _, err := tx.Exec(`DELETE FROM oauth_spent_code WHERE expires_at <= $1`, now); err != nil {
+	spent := table.OAuthSpentCode
+	if _, err := spent.DELETE().WHERE(spent.ExpiresAt.LT_EQ(pg.TimestampzT(now))).Exec(tx); err != nil {
 		return "", failure
 	}
 	var grant, clientID, redirectURI, challenge, resource string
-	err := tx.QueryRow("SELECT grant_id FROM oauth_spent_code WHERE hash=$1", h).Scan(&grant)
+	err := store.Row(tx, pg.SELECT(spent.GrantID).FROM(spent).WHERE(spent.Hash.EQ(pg.String(h)))).Scan(&grant)
 	if err == nil {
 		invalid.revokeGrant = grant
 		return "", invalid
@@ -853,15 +885,16 @@ func (s *Server) exchangeCode(tx *sql.Tx, c client, f url.Values) (string, *toke
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", failure
 	}
-	err = tx.QueryRow(`SELECT grant_id,client_id,redirect_uri,challenge,resource FROM oauth_request
- WHERE code_hash=$1 AND code_expires>=$2`, h, now).Scan(&grant, &clientID, &redirectURI, &challenge, &resource)
+	a := table.OAuthRequest
+	err = store.Row(tx, pg.SELECT(a.GrantID, a.ClientID, a.RedirectURI, a.Challenge, a.Resource).FROM(a).
+		WHERE(a.CodeHash.EQ(pg.String(h)).AND(a.CodeExpires.GT_EQ(pg.TimestampzT(now))))).Scan(&grant, &clientID, &redirectURI, &challenge, &resource)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", invalid
 	}
 	if err != nil {
 		return "", failure
 	}
-	if _, err := tx.Exec("INSERT INTO oauth_spent_code(hash,grant_id,expires_at) VALUES ($1,$2,$3)", h, grant, now.Add(refreshTTL)); err != nil {
+	if _, err := spent.INSERT(spent.Hash, spent.GrantID, spent.ExpiresAt).VALUES(h, grant, now.Add(refreshTTL)).Exec(tx); err != nil {
 		return "", failure
 	}
 	if clientID != c.ID {
@@ -885,8 +918,10 @@ func (s *Server) refresh(tx *sql.Tx, c client, f url.Values) (string, *tokenErro
 	var grant, clientID string
 	var expires time.Time
 	var used, revoked sql.NullTime
-	err := tx.QueryRow(`SELECT t.grant_id, g.client_id, t.expires_at, t.used_at, g.revoked_at FROM oauth_token t JOIN oauth_grant g ON g.id = t.grant_id WHERE t.hash = $1 AND t.kind = 'refresh'`,
-		hash(f.Get("refresh_token"))).Scan(&grant, &clientID, &expires, &used, &revoked)
+	t, g := table.OAuthToken, table.OAuthGrant
+	digest := pg.String(hash(f.Get("refresh_token")))
+	err := store.Row(tx, pg.SELECT(t.GrantID, g.ClientID, t.ExpiresAt, t.UsedAt, g.RevokedAt).
+		FROM(t.INNER_JOIN(g, g.ID.EQ(t.GrantID))).WHERE(t.Hash.EQ(digest).AND(t.Kind.EQ(pg.String("refresh"))))).Scan(&grant, &clientID, &expires, &used, &revoked)
 	invalid := &tokenError{status: http.StatusBadRequest, code: "invalid_grant", desc: "the refresh token is invalid, expired or used"}
 	failure := &tokenError{status: http.StatusInternalServerError, code: "server_error"}
 	switch {
@@ -903,7 +938,7 @@ func (s *Server) refresh(tx *sql.Tx, c client, f url.Values) (string, *tokenErro
 	case !s.now().Before(expires):
 		return "", invalid
 	}
-	res, err := tx.Exec(`UPDATE oauth_token SET used_at = $1 WHERE hash = $2 AND used_at IS NULL`, s.now(), hash(f.Get("refresh_token")))
+	res, err := t.UPDATE(t.UsedAt).SET(s.now()).WHERE(t.Hash.EQ(digest).AND(t.UsedAt.IS_NULL())).Exec(tx)
 	if err != nil {
 		return "", failure
 	}
@@ -931,7 +966,9 @@ type Grant struct {
 }
 
 func (s *Server) Grants() ([]Grant, error) {
-	rows, err := s.db.Query(`SELECT id, client_id, client_name, redirect_host, agent, created_at, revoked_at FROM oauth_grant ORDER BY created_at DESC`)
+	g := table.OAuthGrant
+	query, args := pg.SELECT(g.ID, g.ClientID, g.ClientName, g.RedirectHost, g.Agent, g.CreatedAt, g.RevokedAt).FROM(g).ORDER_BY(g.CreatedAt.DESC()).Sql()
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -954,9 +991,14 @@ func (s *Server) Grants() ([]Grant, error) {
 	return out, rows.Err()
 }
 
+func revokeGrant(id string, now time.Time) pg.UpdateStatement {
+	g := table.OAuthGrant
+	return g.UPDATE(g.RevokedAt).SET(now).WHERE(g.ID.EQ(pg.String(id)).AND(g.RevokedAt.IS_NULL()))
+}
+
 // Revoke ends a grant: its access and refresh tokens stop working at once.
 func (s *Server) Revoke(id string) bool {
-	res, err := s.db.Exec(`UPDATE oauth_grant SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL`, s.now(), id)
+	res, err := revokeGrant(id, s.now()).Exec(s.db)
 	if err != nil {
 		s.log.Error("revoke grant", "err", err)
 		return false
@@ -973,10 +1015,11 @@ func (s *Server) Cleanup(ctx context.Context) error {
 	}
 	defer tx.Rollback()
 	now := s.now()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_token t WHERE expires_at <= $1
- AND (used_at IS NULL OR NOT EXISTS (
- SELECT FROM oauth_token live JOIN oauth_grant g ON g.id=live.grant_id
- WHERE live.grant_id=t.grant_id AND live.expires_at>$1 AND live.used_at IS NULL AND g.revoked_at IS NULL))`, now); err != nil {
+	t, g := table.OAuthToken, table.OAuthGrant
+	live := t.AS("live")
+	active := pg.EXISTS(pg.SELECT(live.Hash).FROM(live.INNER_JOIN(g, g.ID.EQ(live.GrantID))).
+		WHERE(live.GrantID.EQ(t.GrantID).AND(live.ExpiresAt.GT(pg.TimestampzT(now))).AND(live.UsedAt.IS_NULL()).AND(g.RevokedAt.IS_NULL())))
+	if _, err := t.DELETE().WHERE(t.ExpiresAt.LT_EQ(pg.TimestampzT(now)).AND(t.UsedAt.IS_NULL().OR(pg.NOT(active)))).ExecContext(ctx, tx); err != nil {
 		return err
 	}
 	if err := cleanupClients(ctx, tx, now); err != nil {
@@ -986,8 +1029,9 @@ func (s *Server) Cleanup(ctx context.Context) error {
 }
 
 func cleanupClients(ctx context.Context, tx *sql.Tx, now time.Time) error {
-	_, err := tx.ExecContext(ctx, `DELETE FROM oauth_client c WHERE created_at <= $1
- AND NOT EXISTS (SELECT FROM oauth_grant WHERE client_id=c.id AND revoked_at IS NULL)
- AND NOT EXISTS (SELECT FROM oauth_request WHERE client_id=c.id AND status='pending' AND expires>=$2)`, now.Add(-registrationTTL), now)
+	c, g, a := table.OAuthClient, table.OAuthGrant, table.OAuthRequest
+	active := pg.EXISTS(pg.SELECT(g.ID).FROM(g).WHERE(g.ClientID.EQ(c.ID).AND(g.RevokedAt.IS_NULL())))
+	pending := pg.EXISTS(pg.SELECT(a.ID).FROM(a).WHERE(a.ClientID.EQ(c.ID).AND(a.Status.EQ(pg.String("pending"))).AND(a.Expires.GT_EQ(pg.TimestampzT(now)))))
+	_, err := c.DELETE().WHERE(c.CreatedAt.LT_EQ(pg.TimestampzT(now.Add(-registrationTTL))).AND(pg.NOT(active)).AND(pg.NOT(pending))).ExecContext(ctx, tx)
 	return err
 }

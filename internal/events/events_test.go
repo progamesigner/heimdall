@@ -19,7 +19,7 @@ import (
 
 func newEvents(t *testing.T) *Events {
 	t.Helper()
-	st, err := store.Open(context.Background(), testpg.URL(t))
+	st, err := store.Open(testpg.URL(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -45,7 +45,7 @@ func TestNineTools(t *testing.T) {
 // Protects against a race: an agent removed after authentication can finish no call, and
 // nothing it sends touches the agent that took its name.
 func TestRemovedAgentCannotFinishACall(t *testing.T) {
-	st, err := store.Open(t.Context(), testpg.URL(t))
+	st, err := store.Open(testpg.URL(t))
 	if err != nil {
 		t.Fatal(err)
 	}

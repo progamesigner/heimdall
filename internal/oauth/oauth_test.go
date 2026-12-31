@@ -26,7 +26,7 @@ func testServer(t *testing.T) (*Server, *store.Store) {
 	return testServerAt(t, testpg.URL(t))
 }
 func testServerAt(t *testing.T, dsn string) (*Server, *store.Store) {
-	st, err := store.Open(t.Context(), dsn)
+	st, err := store.Open(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestSpentCodeReplayAfterRestartRevokesGrant(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := store.Open(context.Background(), dsn)
+	reopened, err := store.Open(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}

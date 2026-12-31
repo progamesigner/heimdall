@@ -16,9 +16,13 @@ import (
 	"strings"
 	"time"
 
+	pg "github.com/go-jet/jet/v2/postgres"
+
+	"github.com/progamesigner/heimdall/internal/db/heimdall/public/table"
 	"github.com/progamesigner/heimdall/internal/hub"
 	"github.com/progamesigner/heimdall/internal/inflight"
 	"github.com/progamesigner/heimdall/internal/netguard"
+	"github.com/progamesigner/heimdall/internal/store"
 	"github.com/progamesigner/heimdall/internal/webhooks"
 )
 
@@ -101,16 +105,17 @@ func (w *Waker) claim() (func() error, time.Duration, error) {
 	var lease *time.Time
 	var attempt int
 	var delay int64
-	err := db.QueryRow(`WITH job AS (
-    SELECT agent, seq, attempt, greatest(lease, ready, queued + $1 * interval '1 microsecond') AS due
-    FROM wake ORDER BY due, queued LIMIT 1 FOR UPDATE SKIP LOCKED
- ), claimed AS (
-    UPDATE wake w SET lease = clock_timestamp() + interval '1 minute'
-    FROM job WHERE w.agent = job.agent AND job.due <= now()
-    RETURNING w.lease
- )
- SELECT agent, seq, attempt, (SELECT lease FROM claimed),
-    ceil(extract(epoch FROM due - now()) * 1000000)::bigint FROM job`, w.opts.Debounce.Microseconds()).Scan(&id, &seq, &attempt, &lease, &delay)
+	q := table.Wake
+	queued := q.Queued.ADD(pg.INTERVAL(float64(w.opts.Debounce.Microseconds()), pg.MICROSECOND))
+	due := pg.TimestampzExp(pg.GREATEST(q.Lease, q.Ready, queued))
+	job := pg.CTE("job").AS(pg.SELECT(q.Agent, q.Seq, q.Attempt, due.AS("due")).FROM(q).
+		ORDER_BY(due.ASC(), q.Queued.ASC()).LIMIT(1).FOR(pg.UPDATE().SKIP_LOCKED()))
+	at := pg.TimestampzColumn("due").From(job)
+	claimed := pg.CTE("claimed").AS(q.UPDATE(q.Lease).SET(inflight.Deadline(time.Minute)).FROM(job).
+		WHERE(q.Agent.EQ(q.Agent.From(job)).AND(at.LT_EQ(pg.NOW()))).RETURNING(q.Lease))
+	stmt := pg.WITH(job, claimed)(pg.SELECT(q.Agent.From(job), q.Seq.From(job), q.Attempt.From(job),
+		pg.SELECT(q.Lease.From(claimed)).FROM(claimed), inflight.Delay(at)).FROM(job))
+	err := store.Row(db, stmt).Scan(&id, &seq, &attempt, &lease, &delay)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -120,7 +125,13 @@ func (w *Waker) claim() (func() error, time.Duration, error) {
 	return func() error { return w.fire(id, seq, *lease, attempt) }, 0, nil
 }
 
+func owned(id string, lease time.Time) pg.BoolExpression {
+	q := table.Wake
+	return q.Agent.EQ(pg.String(id)).AND(q.Lease.EQ(pg.TimestampzT(lease)))
+}
+
 func (w *Waker) fire(id string, seq int64, lease time.Time, attempt int) error {
+	q := table.Wake
 	if err := w.hub.Sync(context.Background()); err != nil {
 		return err
 	}
@@ -132,7 +143,7 @@ func (w *Waker) fire(id string, seq int64, lease time.Time, attempt int) error {
 	gap := w.gaps[a.Wake.Type]
 	if a.LastWake != nil && attempt == 0 {
 		ready := a.LastWake.At.Add(gap)
-		res, err := db.Exec("UPDATE wake SET ready=$3, lease=NULL WHERE agent=$1 AND lease=$2 AND $3>now()", id, lease, ready)
+		res, err := q.UPDATE(q.Ready, q.Lease).SET(ready, pg.NULL).WHERE(owned(id, lease).AND(pg.TimestampzT(ready).GT(pg.NOW()))).Exec(db)
 		if err != nil {
 			return err
 		}
@@ -142,7 +153,7 @@ func (w *Waker) fire(id string, seq int64, lease time.Time, attempt int) error {
 	}
 	finish := func(tx *sql.Tx) error {
 		// Mail arriving during delivery needs a fresh wake.
-		res, err := tx.Exec("DELETE FROM wake WHERE agent=$1 AND lease=$2 AND seq=$3", id, lease, seq)
+		res, err := q.DELETE().WHERE(owned(id, lease).AND(q.Seq.EQ(pg.Int64(seq)))).Exec(tx)
 		if err != nil {
 			return err
 		}
@@ -159,8 +170,7 @@ func (w *Waker) fire(id string, seq int64, lease time.Time, attempt int) error {
 		return w.hub.WhileLive(id, finish)
 	}
 	// Reserve the provider interval even if the process dies during the request.
-	res, err := db.Exec(`UPDATE wake SET ready=clock_timestamp()+$3 * interval '1 microsecond'
- WHERE agent=$1 AND lease=$2 AND lease>now()`, id, lease, gap.Microseconds())
+	res, err := q.UPDATE(q.Ready).SET(inflight.Deadline(gap)).WHERE(owned(id, lease).AND(q.Lease.GT(pg.NOW()))).Exec(db)
 	if err != nil {
 		return err
 	}
@@ -175,8 +185,8 @@ func (w *Waker) fire(id string, seq int64, lease time.Time, attempt int) error {
 }
 
 func release(tx *sql.Tx, id string, lease time.Time, attempt int, delay time.Duration) error {
-	res, err := tx.Exec(`UPDATE wake SET lease=NULL, attempt=$3, ready=clock_timestamp()+$4 * interval '1 microsecond'
- WHERE agent=$1 AND lease=$2`, id, lease, attempt, delay.Microseconds())
+	q := table.Wake
+	res, err := q.UPDATE(q.Lease, q.Attempt, q.Ready).SET(pg.NULL, attempt, inflight.Deadline(delay)).WHERE(owned(id, lease)).Exec(tx)
 	if err != nil {
 		return err
 	}
@@ -268,7 +278,7 @@ func clip(s string, n int) string {
 
 func (w *Waker) StopClaiming() { w.wg.Stop() }
 func (w *Waker) Stop()         { w.wg.Stop(); w.wg.Wait() }
-func (w *Waker) Idle()         { inflight.Idle(w.hub.DB(), "wake") }
+func (w *Waker) Idle()         { inflight.Idle(w.hub.DB(), table.Wake) }
 
 // Text is what a woken agent reads: how much is new, the newest item, and what to do.
 func Text(h *hub.Hub, a hub.Agent) (string, int, error) {

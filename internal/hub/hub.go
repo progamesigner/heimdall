@@ -20,8 +20,10 @@ import (
 	"time"
 	"unicode/utf8"
 
+	pg "github.com/go-jet/jet/v2/postgres"
 	"github.com/google/uuid"
 
+	"github.com/progamesigner/heimdall/internal/db/heimdall/public/table"
 	"github.com/progamesigner/heimdall/internal/store"
 	"github.com/progamesigner/heimdall/internal/webhooks"
 )
@@ -79,7 +81,9 @@ func (h *Hub) Sync(ctx context.Context) error {
 
 func (h *Hub) catchUp(ctx context.Context, tx *sql.Tx) error {
 	var revision int64
-	if err := tx.QueryRowContext(ctx, "SELECT revision FROM schema_version").Scan(&revision); err != nil {
+	v := table.SchemaVersion
+	query, args := pg.SELECT(v.Revision).FROM(v).Sql()
+	if err := tx.QueryRowContext(ctx, query, args...).Scan(&revision); err != nil {
 		return err
 	}
 	var events []Ev
@@ -306,14 +310,16 @@ func (h *Hub) WhileLive(id string, fn func(*sql.Tx) error) error {
 
 func enqueue(tx *sql.Tx, a *Agent, seq int64) error {
 	if a.Wake.Type != "none" && a.Wake.Type != "mcp_events" {
-		if _, err := tx.Exec(`INSERT INTO wake(agent,seq) VALUES ($1,$2)
- ON CONFLICT(agent) DO UPDATE SET seq=excluded.seq, attempt=0,
- queued=CASE WHEN wake.lease IS NULL THEN wake.queued ELSE excluded.queued END`, a.ID, seq); err != nil {
+		w := table.Wake
+		queued := pg.CASE().WHEN(w.Lease.IS_NULL()).THEN(w.Queued).ELSE(w.EXCLUDED.Queued)
+		if _, err := w.INSERT(w.Agent, w.Seq).VALUES(a.ID, seq).ON_CONFLICT(w.Agent).
+			DO_UPDATE(pg.SET(w.Seq.SET(w.EXCLUDED.Seq), w.Attempt.SET(pg.Int(0)), w.Queued.SET(pg.TimestampzExp(queued)))).Exec(tx); err != nil {
 			return err
 		}
 	}
-	_, err := tx.Exec(`INSERT INTO delivery(sub,seq)
- SELECT id,$2 FROM event_sub WHERE agent=$1 AND name='inbox.message' AND expires_at>$3`, a.ID, seq, time.Now())
+	d, sub := table.Delivery, table.EventSub
+	_, err := d.INSERT(d.Sub, d.Seq).QUERY(pg.SELECT(sub.ID, pg.Int64(seq)).FROM(sub).
+		WHERE(sub.Agent.EQ(pg.String(a.ID)).AND(sub.Name.EQ(pg.String("inbox.message"))).AND(sub.ExpiresAt.GT(pg.TimestampzT(time.Now()))))).Exec(tx)
 	return err
 }
 

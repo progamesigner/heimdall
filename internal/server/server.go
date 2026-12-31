@@ -57,7 +57,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.OwnerToken == "" {
 		return nil, errors.New("HEIMDALL_OWNER_TOKEN is required")
 	}
-	st, err := store.Open(ctx, cfg.DatabaseURL)
+	st, err := store.Open(cfg.DatabaseURL)
 	if err != nil {
 		return nil, err
 	}

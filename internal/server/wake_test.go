@@ -31,7 +31,7 @@ func TestFailedStartDoesNotWakePendingAgents(t *testing.T) {
 			ctx := context.Background()
 			dsn := testpg.URL(t)
 			log := slog.New(slog.NewTextHandler(io.Discard, nil))
-			st, err := store.Open(ctx, dsn)
+			st, err := store.Open(dsn)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -133,18 +133,25 @@ func TestWebhookWakeSignsWithASecret(t *testing.T) {
 }
 
 func TestSecondBurstWaitsForTheInterval(t *testing.T) {
-	rx := newReceiver(t, nil)
+	received := make(chan time.Time, 2)
+	rx := newReceiver(t, func(got) (int, any) {
+		received <- time.Now()
+		return http.StatusOK, nil
+	})
 	h := start(t, withWake(func(c *server.Config) {
 		c.Wake.Debounce = 20 * time.Millisecond
 		c.Wake.MinInterval = gaps(400 * time.Millisecond)
 	}))
 	addAgent(t, h, "grok", &hub.Wake{Type: "webhook", URL: rx.URL})
 	h.assign("grok", "a")
-	until(t, func() bool { return rx.count() == 1 })
-	first := time.Now()
+	first := <-received
 	h.assign("grok", "b")
-	until(t, func() bool { return rx.count() == 2 })
-	if time.Since(first) < 300*time.Millisecond {
+	second := <-received
+	h.Waker.Idle()
+	if rx.count() != 2 {
+		t.Fatal("expected two wakes", rx.count())
+	}
+	if second.Sub(first) < 300*time.Millisecond {
 		t.Fatal("did not wait for the interval")
 	}
 }
@@ -174,19 +181,20 @@ func TestWakeRetriesOnlyServerErrors(t *testing.T) {
 	}))
 	addAgent(t, h, "grok", &hub.Wake{Type: "webhook", URL: rx.URL})
 	h.assign("grok", "b")
-	until(t, func() bool { return rx.count() == 3 })
 	h.Waker.Idle()
 	if rx.count() != 3 {
 		t.Fatal("1 try + 2 retries on 503", rx.count())
 	}
-	if r, _ := h.Hub.Agent(h.agentID("grok")); r.LastWake.OK {
+	if err := h.Hub.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := h.Hub.Agent(h.agentID("grok")); r.LastWake == nil || r.LastWake.OK {
 		t.Fatal("last wake must be a failure")
 	}
 	mu.Lock()
 	mode = 401
 	mu.Unlock()
 	h.assign("grok", "c")
-	until(t, func() bool { return rx.count() == 4 })
 	h.Waker.Idle()
 	if rx.count() != 4 {
 		t.Fatal("401 must not be retried", rx.count())
