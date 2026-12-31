@@ -31,7 +31,7 @@ func start(t *testing.T, opts ...opt) *harness {
 	t.Helper()
 	cfg := server.Config{
 		OwnerToken: "test", PublicAddr: "127.0.0.1:0", OwnerAddr: "127.0.0.1:0", AllowInsecure: true,
-		Wake:          wake.Options{Debounce: 30 * time.Millisecond, Retries: 1, Backoff: func(int) time.Duration { return 10 * time.Millisecond }},
+		Wake:          wake.Options{Debounce: 30 * time.Millisecond},
 		EventsBackoff: func(int) time.Duration { return 10 * time.Millisecond },
 		Log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}

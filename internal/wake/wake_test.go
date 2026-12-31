@@ -148,9 +148,9 @@ func TestValidateWebhookURL(t *testing.T) {
 
 func TestMalformedWebhookDelivery(t *testing.T) {
 	w := newWaker(t)
-	ok, detail, retry := w.deliver(hub.Agent{Wake: hub.Wake{Type: "webhook", URL: "http://["}}, "wake", 0)
-	if ok || retry || !strings.Contains(detail, "config") {
-		t.Fatalf("got %v, %q, %v", ok, detail, retry)
+	ok, detail := w.deliver(hub.Agent{Wake: hub.Wake{Type: "webhook", URL: "http://["}}, "wake", 0)
+	if ok || !strings.Contains(detail, "config") {
+		t.Fatalf("got %v, %q", ok, detail)
 	}
 }
 
@@ -158,9 +158,9 @@ func TestWebhookRefusesPrivateAddress(t *testing.T) {
 	var transport snapshotTransport
 	w := Waker{webhook: &http.Client{Transport: &transport}}
 	for _, raw := range []string{"http://127.0.0.1", "https://127.0.0.1"} {
-		ok, detail, retry := w.deliver(hub.Agent{Wake: hub.Wake{Type: "webhook", URL: raw}}, "wake", 0)
-		if ok || retry || !strings.Contains(detail, "config") {
-			t.Errorf("%s: got %v, %q, %v", raw, ok, detail, retry)
+		ok, detail := w.deliver(hub.Agent{Wake: hub.Wake{Type: "webhook", URL: raw}}, "wake", 0)
+		if ok || !strings.Contains(detail, "config") {
+			t.Errorf("%s: got %v, %q", raw, ok, detail)
 		}
 	}
 	if transport.called {
@@ -180,12 +180,12 @@ func TestWebhookSigningFailureDoesNotSend(t *testing.T) {
 	var transport snapshotTransport
 	w := newWaker(t, Options{AllowInsecure: true, HTTP: &http.Client{Transport: &transport}})
 	a := hub.Agent{Wake: hub.Wake{Type: "webhook", URL: "https://example.org/fire", Secret: "whsec_!!!"}}
-	ok, detail, retry := w.deliver(a, "wake", 0)
+	ok, detail := w.deliver(a, "wake", 0)
 	if transport.called {
 		t.Error("sent unsigned wake after signing failure")
 	}
-	if ok || retry || !strings.Contains(detail, "config") {
-		t.Fatalf("got %v, %q, %v", ok, detail, retry)
+	if ok || !strings.Contains(detail, "config") {
+		t.Fatalf("got %v, %q", ok, detail)
 	}
 }
 
@@ -195,9 +195,9 @@ func TestWebhookAllowsPrivateAddressOnlyWhenInsecure(t *testing.T) {
 	}))
 	defer srv.Close()
 	w := newWaker(t, Options{AllowInsecure: true})
-	ok, detail, retry := w.deliver(hub.Agent{Wake: hub.Wake{Type: "webhook", URL: srv.URL}}, "wake", 0)
-	if !ok || retry || detail != "HTTP 204" {
-		t.Fatalf("got %v, %q, %v", ok, detail, retry)
+	ok, detail := w.deliver(hub.Agent{Wake: hub.Wake{Type: "webhook", URL: srv.URL}}, "wake", 0)
+	if !ok || detail != "HTTP 204" {
+		t.Fatalf("got %v, %q", ok, detail)
 	}
 }
 
@@ -223,7 +223,7 @@ func TestTextRejectsReplacedAgent(t *testing.T) {
 }
 
 func TestWakeReplacementDuringDelivery(t *testing.T) {
-	w := newWaker(t, Options{Debounce: time.Hour, Retries: 1, Backoff: func(int) time.Duration { return 0 }})
+	w := newWaker(t, Options{Debounce: time.Hour})
 	r, _, err := w.hub.AddAgent(hub.AgentInput{Name: ptr("old"), Wake: &hub.Wake{Type: "command", Argv: []string{"old-destination"}}})
 	if err != nil {
 		t.Fatal(err)
@@ -254,7 +254,7 @@ func TestWakeReplacementDuringDelivery(t *testing.T) {
 			close(entered)
 			return
 		}
-		if err := w.fire(r.ID, seq, lease, 0); err != nil {
+		if err := w.fire(r.ID, seq, lease); err != nil {
 			t.Error(err)
 		}
 	}()
@@ -298,9 +298,9 @@ func TestWebhookUsesSnapshotCount(t *testing.T) {
 	var payload snapshotTransport
 	w := Waker{opts: Options{AllowInsecure: true}, webhook: &http.Client{Transport: &payload}}
 	r := hub.Agent{ID: "app", Wake: hub.Wake{Type: "webhook", URL: "https://example.test/fire"}}
-	ok, detail, retry := w.deliver(r, "snapshot text", 3)
-	if !ok || retry {
-		t.Fatalf("got %v, %q, %v", ok, detail, retry)
+	ok, detail := w.deliver(r, "snapshot text", 3)
+	if !ok {
+		t.Fatalf("got %v, %q", ok, detail)
 	}
 	if payload.Text != "snapshot text" || payload.Unacked != 3 {
 		t.Fatalf("wrong snapshot: %+v", payload)
@@ -339,7 +339,7 @@ func TestSameNameAgentDoesNotInheritTimerOrSpacing(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("new agent blocked by old spacing or timer")
 	}
-	if err := w.fire(old.ID, 0, time.Time{}, 0); err != nil {
+	if err := w.fire(old.ID, 0, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	select {

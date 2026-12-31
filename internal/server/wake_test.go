@@ -170,37 +170,6 @@ func TestNoWakeWhenAcked(t *testing.T) {
 	}
 }
 
-// Protects providers: a server error is retried a bounded number of times, a refusal never.
-func TestWakeRetriesOnlyServerErrors(t *testing.T) {
-	var mu sync.Mutex
-	mode := 503
-	rx := newReceiver(t, func(got) (int, any) { mu.Lock(); defer mu.Unlock(); return mode, map[string]any{} })
-	h := start(t, withWake(func(c *server.Config) {
-		c.Wake.MinInterval = gaps(0)
-		c.Wake.Retries = 2
-	}))
-	addAgent(t, h, "grok", &hub.Wake{Type: "webhook", URL: rx.URL})
-	h.assign("grok", "b")
-	h.Waker.Idle()
-	if rx.count() != 3 {
-		t.Fatal("1 try + 2 retries on 503", rx.count())
-	}
-	if err := h.Hub.Sync(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if r, _ := h.Hub.Agent(h.agentID("grok")); r.LastWake == nil || r.LastWake.OK {
-		t.Fatal("last wake must be a failure")
-	}
-	mu.Lock()
-	mode = 401
-	mu.Unlock()
-	h.assign("grok", "c")
-	h.Waker.Idle()
-	if rx.count() != 4 {
-		t.Fatal("401 must not be retried", rx.count())
-	}
-}
-
 func TestClaudeRoutineWake(t *testing.T) {
 	rx := newReceiver(t, func(got) (int, any) {
 		return 200, map[string]any{"type": "routine_fire", "claude_code_session_id": "cse_1", "claude_code_session_url": "https://claude.ai/code/x"}

@@ -347,7 +347,7 @@ func enqueue(tx *sql.Tx, a *Agent, seq int64) error {
 		w := table.Wake
 		queued := pg.CASE().WHEN(w.Lease.IS_NULL()).THEN(w.Queued).ELSE(w.EXCLUDED.Queued)
 		if _, err := w.INSERT(w.Agent, w.Seq).VALUES(a.ID, seq).ON_CONFLICT(w.Agent).
-			DO_UPDATE(pg.SET(w.Seq.SET(w.EXCLUDED.Seq), w.Attempt.SET(pg.Int(0)), w.Queued.SET(pg.TimestampzExp(queued)))).Exec(tx); err != nil {
+			DO_UPDATE(pg.SET(w.Seq.SET(w.EXCLUDED.Seq), w.Queued.SET(pg.TimestampzExp(queued)))).Exec(tx); err != nil {
 			return err
 		}
 	}

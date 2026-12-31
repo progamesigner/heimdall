@@ -169,7 +169,7 @@ func TestReplicaOAuth(t *testing.T) {
 func TestReplicaWake(t *testing.T) {
 	rx := newReceiver(t, nil)
 	dsn := testpg.URL(t)
-	opts := wake.Options{AllowInsecure: true, Debounce: 300 * time.Millisecond, Retries: 1}
+	opts := wake.Options{AllowInsecure: true, Debounce: 300 * time.Millisecond}
 	same := func(c *server.Config) { c.DatabaseURL = dsn; c.Wake = opts }
 	a, b := start(t, same), start(t, same)
 	tok := addAgent(t, a, "app", &hub.Wake{Type: "webhook", URL: rx.URL, Bearer: "old"})

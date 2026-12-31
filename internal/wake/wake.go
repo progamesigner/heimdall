@@ -51,8 +51,6 @@ type Options struct {
 	Debounce      time.Duration
 	MinInterval   map[string]time.Duration // overrides
 	ClaudeAPIBase string
-	Retries       int
-	Backoff       func(n int) time.Duration
 	Run           Runner
 	HTTP          *http.Client
 	AllowInsecure bool // permits http and private webhook addresses in tests
@@ -72,9 +70,6 @@ func New(h *hub.Hub, log *slog.Logger, opts Options) *Waker {
 	}
 	if opts.ClaudeAPIBase == "" {
 		opts.ClaudeAPIBase = "https://api.anthropic.com"
-	}
-	if opts.Backoff == nil {
-		opts.Backoff = func(n int) time.Duration { return 500 * time.Millisecond << n }
 	}
 	if opts.Run == nil {
 		opts.Run = runProgram
@@ -103,26 +98,25 @@ func (w *Waker) claim() (func() error, time.Duration, error) {
 	var id string
 	var seq int64
 	var lease *time.Time
-	var attempt int
 	var delay int64
 	q := table.Wake
 	queued := q.Queued.ADD(pg.INTERVAL(float64(w.opts.Debounce.Microseconds()), pg.MICROSECOND))
 	due := pg.TimestampzExp(pg.GREATEST(q.Lease, q.Ready, queued))
-	job := pg.CTE("job").AS(pg.SELECT(q.Agent, q.Seq, q.Attempt, due.AS("due")).FROM(q).
+	job := pg.CTE("job").AS(pg.SELECT(q.Agent, q.Seq, due.AS("due")).FROM(q).
 		ORDER_BY(due.ASC(), q.Queued.ASC()).LIMIT(1).FOR(pg.UPDATE().SKIP_LOCKED()))
 	at := pg.TimestampzColumn("due").From(job)
 	claimed := pg.CTE("claimed").AS(q.UPDATE(q.Lease).SET(inflight.Deadline(time.Minute)).FROM(job).
 		WHERE(q.Agent.EQ(q.Agent.From(job)).AND(at.LT_EQ(pg.NOW()))).RETURNING(q.Lease))
-	stmt := pg.WITH(job, claimed)(pg.SELECT(q.Agent.From(job), q.Seq.From(job), q.Attempt.From(job),
+	stmt := pg.WITH(job, claimed)(pg.SELECT(q.Agent.From(job), q.Seq.From(job),
 		pg.SELECT(q.Lease.From(claimed)).FROM(claimed), inflight.Delay(at)).FROM(job))
-	err := store.Row(db, stmt).Scan(&id, &seq, &attempt, &lease, &delay)
+	err := store.Row(db, stmt).Scan(&id, &seq, &lease, &delay)
 	if err != nil {
 		return nil, 0, err
 	}
 	if lease == nil {
 		return nil, time.Duration(delay) * time.Microsecond, nil
 	}
-	return func() error { return w.fire(id, seq, *lease, attempt) }, 0, nil
+	return func() error { return w.fire(id, seq, *lease) }, 0, nil
 }
 
 func owned(id string, lease time.Time) pg.BoolExpression {
@@ -130,7 +124,7 @@ func owned(id string, lease time.Time) pg.BoolExpression {
 	return q.Agent.EQ(pg.String(id)).AND(q.Lease.EQ(pg.TimestampzT(lease)))
 }
 
-func (w *Waker) fire(id string, seq int64, lease time.Time, attempt int) error {
+func (w *Waker) fire(id string, seq int64, lease time.Time) error {
 	q := table.Wake
 	if err := w.hub.Sync(context.Background()); err != nil {
 		return err
@@ -141,7 +135,7 @@ func (w *Waker) fire(id string, seq int64, lease time.Time, attempt int) error {
 	}
 	db := w.hub.DB()
 	gap := w.gaps[a.Wake.Type]
-	if a.LastWake != nil && attempt == 0 {
+	if a.LastWake != nil {
 		ready := a.LastWake.At.Add(gap)
 		res, err := q.UPDATE(q.Ready, q.Lease).SET(ready, pg.NULL).WHERE(owned(id, lease).AND(pg.TimestampzT(ready).GT(pg.NOW()))).Exec(db)
 		if err != nil {
@@ -158,7 +152,7 @@ func (w *Waker) fire(id string, seq int64, lease time.Time, attempt int) error {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
-			return release(tx, id, lease, 0, 0)
+			return release(tx, id, lease)
 		}
 		return nil
 	}
@@ -177,16 +171,13 @@ func (w *Waker) fire(id string, seq int64, lease time.Time, attempt int) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil
 	}
-	ok, detail, retry := w.deliver(a, text, unacked)
-	if retry && attempt < w.opts.Retries {
-		finish = func(tx *sql.Tx) error { return release(tx, id, lease, attempt+1, w.opts.Backoff(attempt)) }
-	}
+	ok, detail := w.deliver(a, text, unacked)
 	return w.hub.RecordWake(id, a.Wake.Type, ok, detail, finish)
 }
 
-func release(tx *sql.Tx, id string, lease time.Time, attempt int, delay time.Duration) error {
+func release(tx *sql.Tx, id string, lease time.Time) error {
 	q := table.Wake
-	res, err := q.UPDATE(q.Lease, q.Attempt, q.Ready).SET(pg.NULL, attempt, inflight.Deadline(delay)).WHERE(owned(id, lease)).Exec(tx)
+	res, err := q.UPDATE(q.Lease, q.Ready).SET(pg.NULL, inflight.Deadline(0)).WHERE(owned(id, lease)).Exec(tx)
 	if err != nil {
 		return err
 	}
@@ -196,7 +187,7 @@ func release(tx *sql.Tx, id string, lease time.Time, attempt int, delay time.Dur
 	return nil
 }
 
-func (w *Waker) deliver(a hub.Agent, text string, unacked int) (ok bool, detail string, retry bool) {
+func (w *Waker) deliver(a hub.Agent, text string, unacked int) (ok bool, detail string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	wk := a.Wake
@@ -206,18 +197,18 @@ func (w *Waker) deliver(a hub.Agent, text string, unacked int) (ok bool, detail 
 		body, _ := json.Marshal(map[string]any{"text": text, "agent": a.ID, "unacked": unacked})
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, wk.URL, bytes.NewReader(body))
 		if err != nil {
-			return false, "config error: invalid webhook URL", false
+			return false, "config error: invalid webhook URL"
 		}
 		if wk.Secret != "" {
 			h, err := webhooks.Sign(wk.Secret, "wake_"+a.ID+"_"+strconv.FormatInt(w.hub.Seq(), 10), body, time.Now())
 			if err != nil {
-				return false, "config error: " + err.Error(), false
+				return false, "config error: " + err.Error()
 			}
 			req.Header = h
 		}
 		if !w.opts.AllowInsecure {
 			if err := netguard.CheckURL(ctx, wk.URL); err != nil {
-				return false, "config error: webhook URL " + err.Error(), false
+				return false, "config error: webhook URL " + err.Error()
 			}
 		}
 		req.Header.Set("content-type", "application/json")
@@ -226,10 +217,10 @@ func (w *Waker) deliver(a hub.Agent, text string, unacked int) (ok bool, detail 
 		}
 		res, err := w.webhook.Do(req)
 		if err != nil {
-			return false, err.Error(), true
+			return false, err.Error()
 		}
 		_ = res.Body.Close()
-		return res.StatusCode < 300 && res.StatusCode >= 200, "HTTP " + strconv.Itoa(res.StatusCode), res.StatusCode == 429 || res.StatusCode >= 500
+		return res.StatusCode < 300 && res.StatusCode >= 200, "HTTP " + strconv.Itoa(res.StatusCode)
 	case "claude_routine":
 		body, _ := json.Marshal(map[string]string{"text": text})
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, w.opts.ClaudeAPIBase+"/v1/claude_code/routines/"+url.PathEscape(wk.RoutineID)+"/fire", bytes.NewReader(body))
@@ -238,7 +229,7 @@ func (w *Waker) deliver(a hub.Agent, text string, unacked int) (ok bool, detail 
 		req.Header.Set("content-type", "application/json")
 		res, err := w.opts.HTTP.Do(req)
 		if err != nil {
-			return false, err.Error(), true
+			return false, err.Error()
 		}
 		defer res.Body.Close()
 		var out struct {
@@ -249,24 +240,24 @@ func (w *Waker) deliver(a hub.Agent, text string, unacked int) (ok bool, detail 
 		}
 		_ = json.NewDecoder(res.Body).Decode(&out)
 		if res.StatusCode >= 200 && res.StatusCode < 300 {
-			return true, "session " + out.SessionID, false
+			return true, "session " + out.SessionID
 		}
-		return false, strings.TrimSpace(fmt.Sprintf("HTTP %d %s", res.StatusCode, out.Error.Type)), res.StatusCode >= 500
+		return false, strings.TrimSpace(fmt.Sprintf("HTTP %d %s", res.StatusCode, out.Error.Type))
 	case "hc":
 		code, out := w.opts.Run(ctx, []string{"hc", "send", wk.Terminal, text}, "")
 		if code == 0 {
-			return true, "sent to " + wk.Terminal, false
+			return true, "sent to " + wk.Terminal
 		}
-		return false, fmt.Sprintf("hc exit %d: %s", code, clip(out, 200)), false
+		return false, fmt.Sprintf("hc exit %d: %s", code, clip(out, 200))
 	case "command":
 		code, out := w.opts.Run(ctx, wk.Argv, text)
 		detail := "exit " + strconv.Itoa(code)
 		if out = strings.TrimSpace(out); out != "" {
 			detail += ": " + clip(out, 200)
 		}
-		return code == 0, detail, code != 0
+		return code == 0, detail
 	}
-	return false, "no wake for " + wk.Type, false
+	return false, "no wake for " + wk.Type
 }
 
 func clip(s string, n int) string {
