@@ -975,6 +975,7 @@ func TestInvalidInputIsRefused(t *testing.T) {
 		"long title":            send(hub.SendInput{Type: "assignment", Title: long}),
 		"one option":            send(hub.SendInput{Type: "question", Content: "x", Options: []string{"a"}}),
 		"options on a message":  send(hub.SendInput{Content: "x", Options: []string{"a", "b"}}),
+		"NUL":                   send(hub.SendInput{Content: "a\x00b"}),
 		"script url":            send(hub.SendInput{Content: "x", URL: "javascript:x"}),
 		"assignment about work": send(hub.SendInput{Type: "assignment", Title: "x", AssignmentID: h.assignOnce(a)}),
 	} {

@@ -25,6 +25,9 @@ func TestOwnerAPINeedsTheOwnerToken(t *testing.T) {
 
 func TestSnapshotHasNoSecrets(t *testing.T) {
 	h := start(t)
+	if status, _ := h.owner("POST", "/api/agents", map[string]any{"name": "http", "wake": map[string]any{"type": "webhook", "url": "http://example.com"}}); status != 400 {
+		t.Fatal("accepted a webhook that is never delivered", status)
+	}
 	h.owner("POST", "/api/agents", map[string]any{"name": "grok", "wake": map[string]any{"type": "webhook", "url": "https://example.com/hook", "bearer": "SECRET_BEARER", "secret": secret(t)}})
 	h.owner("POST", "/api/agents", map[string]any{"name": "claude", "wake": map[string]any{"type": "claude_routine", "routineId": "trig_1", "token": "SECRET_ROUTINE"}})
 	_, state := h.owner("GET", "/api/state", nil)

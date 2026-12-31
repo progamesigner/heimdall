@@ -92,6 +92,14 @@ func (a *API) Snapshot() (State, error) {
 	return s, nil
 }
 
+// checkWake refuses what the waker would never deliver to.
+func checkWake(in hub.AgentInput) error {
+	if in.Wake != nil && in.Wake.Type == "webhook" && !strings.HasPrefix(in.Wake.URL, "https://") {
+		return &hub.Error{Code: "invalid", Message: "wake.url must be https"}
+	}
+	return nil
+}
+
 func (a *API) Routes(mux *http.ServeMux) {
 	route := func(pattern string, fn func(r *http.Request) (int, any, error)) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
@@ -150,6 +158,9 @@ func (a *API) Routes(mux *http.ServeMux) {
 		return 200, map[string]int64{"seq": a.Hub.Seq()}, nil
 	})
 	route("POST /api/agents", input(201, func(_ string, in hub.AgentInput) (any, error) {
+		if err := checkWake(in); err != nil {
+			return nil, err
+		}
 		ag, token, err := a.Hub.AddAgent(in)
 		if err != nil {
 			return nil, err
@@ -157,6 +168,9 @@ func (a *API) Routes(mux *http.ServeMux) {
 		return map[string]any{"agent": a.public(ag), "token": token}, nil
 	}))
 	route("PATCH /api/agents/{id}", input(200, func(id string, in hub.AgentInput) (any, error) {
+		if err := checkWake(in); err != nil {
+			return nil, err
+		}
 		ag, err := a.Hub.UpdateAgent(id, in)
 		if err != nil {
 			return nil, err

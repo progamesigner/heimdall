@@ -293,7 +293,11 @@ func tool[T any](run func(h *hub.Hub, me hub.Agent, in T) (any, error)) func(*hu
 	return func(h *hub.Hub, me hub.Agent, args json.RawMessage) (any, error) {
 		var in T
 		if err := json.Unmarshal(args, &in); err != nil {
-			return nil, &hub.Error{Code: "invalid", Message: "arguments do not match the tool's schema"}
+			problem := "arguments do not match the tool's schema"
+			if te, ok := errors.AsType[*json.UnmarshalTypeError](err); ok && te.Field != "" {
+				problem += ": " + te.Field + " is the wrong type (" + te.Value + ")"
+			}
+			return nil, &hub.Error{Code: "invalid", Message: problem}
 		}
 		return run(h, me, in)
 	}

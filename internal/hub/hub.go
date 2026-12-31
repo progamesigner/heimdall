@@ -22,6 +22,7 @@ import (
 
 	pg "github.com/go-jet/jet/v2/postgres"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/progamesigner/heimdall/internal/db/heimdall/public/table"
 	"github.com/progamesigner/heimdall/internal/store"
@@ -205,6 +206,9 @@ func (h *Hub) transact(actor string, prepare func(*state, *sql.Tx) (string, *Dat
 	}
 	for i, u := range events {
 		raw, err := store.AppendTx(ctx, tx, u.Type, actor, u.D)
+		if pe, ok := errors.AsType[*pgconn.PgError](err); ok && pe.Code == "22P05" {
+			return fail("invalid", "text cannot contain the NUL character (\\u0000)")
+		}
 		if err != nil {
 			return err
 		}
