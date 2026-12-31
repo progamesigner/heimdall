@@ -55,12 +55,18 @@ type Hub struct {
 	state    *state
 	revision int64
 	changed  chan struct{} // closed and replaced on every change
+	next     *syncRound    // not started yet, so whoever asks now may share it
+}
+
+type syncRound struct {
+	done chan struct{}
+	err  error
 }
 
 // New replays the log into memory.
 func New(ctx context.Context, st *store.Store) (*Hub, error) {
 	h := &Hub{store: st, state: newState(), changed: make(chan struct{})}
-	if err := h.Sync(ctx); err != nil {
+	if err := h.sync(ctx); err != nil {
 		return nil, err
 	}
 	return h, nil
@@ -68,9 +74,33 @@ func New(ctx context.Context, st *store.Store) (*Hub, error) {
 
 func (h *Hub) DB() *sql.DB { return h.store.DB() }
 
+// Sync reads everything committed before the call. Callers that arrive while one waits share it.
 func (h *Hub) Sync(ctx context.Context) error {
-	h.write.Lock()
-	defer h.write.Unlock()
+	h.mu.Lock()
+	r := h.next
+	if r == nil {
+		r = &syncRound{done: make(chan struct{})}
+		h.next = r
+		go func() {
+			h.write.Lock()
+			defer h.write.Unlock()
+			h.mu.Lock()
+			h.next = nil
+			h.mu.Unlock()
+			r.err = h.sync(context.Background())
+			close(r.done)
+		}()
+	}
+	h.mu.Unlock()
+	select {
+	case <-r.done:
+		return r.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (h *Hub) sync(ctx context.Context) error {
 	tx, err := h.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return err

@@ -46,6 +46,31 @@ func TestReplicaReadsAndRevocation(t *testing.T) {
 	}
 }
 
+// Protects reads that share a sync: each still sees what was committed before it asked.
+func TestSharedSyncIsFresh(t *testing.T) {
+	a, b := pair(t)
+	addAgent(t, a, "app", nil)
+	id := a.agentID("app")
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 20 {
+				r, err := a.Hub.Send(hub.Owner, hub.SendInput{To: []string{id}, Type: "assignment", Title: "x"})
+				if err == nil {
+					err = b.Hub.Sync(t.Context())
+				}
+				if err == nil {
+					_, err = b.Hub.Assignment(hub.Owner, r.ID)
+				}
+				if err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
 func TestReplicaWrites(t *testing.T) {
 	a, b := pair(t)
 	addAgent(t, a, "app", nil)
