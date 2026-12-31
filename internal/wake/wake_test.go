@@ -155,16 +155,16 @@ func TestMalformedWebhookDelivery(t *testing.T) {
 }
 
 func TestWebhookRefusesPrivateAddress(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		t.Error("private server received wake")
-	}))
-	defer srv.Close()
-	w := newWaker(t)
-	for _, raw := range []string{srv.URL, strings.Replace(srv.URL, "http:", "https:", 1)} {
+	var transport snapshotTransport
+	w := Waker{webhook: &http.Client{Transport: &transport}}
+	for _, raw := range []string{"http://127.0.0.1", "https://127.0.0.1"} {
 		ok, detail, retry := w.deliver(hub.Agent{Wake: hub.Wake{Type: "webhook", URL: raw}}, "wake", 0)
 		if ok || retry || !strings.Contains(detail, "config") {
 			t.Errorf("%s: got %v, %q, %v", raw, ok, detail, retry)
 		}
+	}
+	if transport.called {
+		t.Error("attempted to send a private webhook")
 	}
 }
 
@@ -177,12 +177,13 @@ func TestValidateWebhookSecret(t *testing.T) {
 }
 
 func TestWebhookSigningFailureDoesNotSend(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	var transport snapshotTransport
+	w := newWaker(t, Options{AllowInsecure: true, HTTP: &http.Client{Transport: &transport}})
+	a := hub.Agent{Wake: hub.Wake{Type: "webhook", URL: "https://example.org/fire", Secret: "whsec_!!!"}}
+	ok, detail, retry := w.deliver(a, "wake", 0)
+	if transport.called {
 		t.Error("sent unsigned wake after signing failure")
-	}))
-	defer srv.Close()
-	w := newWaker(t, Options{AllowInsecure: true})
-	ok, detail, retry := w.deliver(hub.Agent{Wake: hub.Wake{Type: "webhook", URL: srv.URL, Secret: "whsec_!!!"}}, "wake", 0)
+	}
 	if ok || retry || !strings.Contains(detail, "config") {
 		t.Fatalf("got %v, %q, %v", ok, detail, retry)
 	}
@@ -279,11 +280,13 @@ func TestWakeReplacementDuringDelivery(t *testing.T) {
 }
 
 type snapshotTransport struct {
+	called  bool
 	Text    string
 	Unacked int
 }
 
 func (p *snapshotTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	p.called = true
 	defer req.Body.Close()
 	if err := json.NewDecoder(req.Body).Decode(p); err != nil {
 		return nil, err
