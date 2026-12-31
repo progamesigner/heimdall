@@ -16,7 +16,6 @@ import (
 	"github.com/progamesigner/heimdall/internal/store"
 	"github.com/progamesigner/heimdall/internal/testpg"
 	"github.com/progamesigner/heimdall/internal/wake"
-	"github.com/progamesigner/heimdall/internal/webhooks"
 )
 
 func withWake(f func(c *server.Config)) opt { return f }
@@ -127,7 +126,7 @@ func TestWebhookWakeSignsWithASecret(t *testing.T) {
 	addAgent(t, h, "grok", &hub.Wake{Type: "webhook", URL: rx.URL, Secret: sec})
 	h.assign("grok", "x")
 	until(t, func() bool { return rx.count() == 1 })
-	if g := rx.all()[0]; !webhooks.Verify(sec, g.Header, g.Body, time.Now(), time.Minute) {
+	if g := rx.all()[0]; !signed(sec, g) {
 		t.Fatal("wake must verify")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"net/http"
 
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,6 +24,12 @@ func secret(t *testing.T) string {
 	b := make([]byte, 32)
 	_, _ = rand.Read(b)
 	return "whsec_" + base64.StdEncoding.EncodeToString(b)
+}
+
+func signed(secret string, g got) bool {
+	ts, _ := strconv.ParseInt(g.Header.Get("webhook-timestamp"), 10, 64)
+	want, err := webhooks.Sign(secret, g.Header.Get("webhook-id"), g.Body, time.Unix(ts, 0))
+	return err == nil && time.Since(time.Unix(ts, 0)) < time.Minute && g.Header.Get("webhook-signature") == want.Get("webhook-signature")
 }
 
 func TestEventsSubscribeDeliverRetryIsolateUnsubscribe(t *testing.T) {
@@ -84,7 +91,7 @@ func TestEventsSubscribeDeliverRetryIsolateUnsubscribe(t *testing.T) {
 		t.Fatalf("delivery %+v", ev)
 	}
 	for _, g := range rx.all() {
-		if !webhooks.Verify(sec, g.Header, g.Body, time.Now(), 5*time.Minute) {
+		if !signed(sec, g) {
 			t.Fatal("every request must verify")
 		}
 	}
