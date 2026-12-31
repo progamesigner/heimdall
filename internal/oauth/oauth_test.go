@@ -221,12 +221,21 @@ func TestSpentCodeReplayAfterRestartRevokesGrant(t *testing.T) {
 	}
 }
 
-func TestMetadataCacheEvicts(t *testing.T) {
+func TestMetadataCacheAndOutage(t *testing.T) {
 	s, _ := testServer(t)
 	now := time.Now()
 	s.nowFor = func() time.Time { return now }
 	doc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(client{ID: "http://" + r.Host + r.URL.Path, RedirectURIs: []string{"https://app.example/cb"}})
+		switch r.URL.Path {
+		case "/down":
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		case "/cut":
+			w.Header().Set("Content-Length", "900")
+			_, _ = w.Write([]byte("{"))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(client{ID: "http://" + r.Host + r.URL.Path, Name: strings.Repeat("測", 120), RedirectURIs: []string{"https://app.example/cb"}})
 	}))
 	defer doc.Close()
 	for i := 0; i < 140; i++ {
@@ -239,8 +248,16 @@ func TestMetadataCacheEvicts(t *testing.T) {
 		t.Error("metadata cache is unbounded", len(s.cimd))
 	}
 	now = now.Add(cimdTTL)
-	if _, err := s.metadataClient(httptest.NewRequest("GET", "/", nil), doc.URL+"/new"); err != nil {
-		t.Fatal(err)
+	if c, err := s.metadataClient(httptest.NewRequest("GET", "/", nil), doc.URL+"/new"); err != nil || c.Name != strings.Repeat("測", 100) {
+		t.Fatal(c.Name, err)
+	}
+	for _, path := range []string{"/down", "/cut"} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", "/", strings.NewReader("grant_type=refresh_token&client_id="+url.QueryEscape(doc.URL+path)))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if s.token(w, r); w.Code != http.StatusServiceUnavailable {
+			t.Error("a metadata outage must not look like a bad client", path, w.Code, w.Body)
+		}
 	}
 	if len(s.cimd) != 1 {
 		t.Fatal("expired metadata was retained", len(s.cimd))

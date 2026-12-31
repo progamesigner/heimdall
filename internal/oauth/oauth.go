@@ -268,9 +268,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "Unnamed client"
 	}
-	if len(name) > 100 {
-		name = name[:100]
-	}
+	name = clip(name)
 	method := in.AuthMethod
 	if method == "" {
 		method = "none"
@@ -333,6 +331,11 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, out)
 }
 
+func clip(name string) string {
+	r := []rune(name)
+	return string(r[:min(len(r), 100)])
+}
+
 func isMetadataURL(id string, insecure bool) bool {
 	u, err := url.Parse(id)
 	if err != nil || !validURLHost(u) || u.Path == "" || u.Path == "/" || strings.Contains(id, "#") {
@@ -341,7 +344,10 @@ func isMetadataURL(id string, insecure bool) bool {
 	return u.Scheme == "https" || (insecure && u.Scheme == "http")
 }
 
-var errClientLookup = errors.New("client database unavailable")
+var (
+	errClientLookup = errors.New("client database unavailable")
+	errClientFetch  = errors.New("cannot fetch client metadata")
+)
 
 func (s *Server) client(r *http.Request, id string) (client, error) {
 	if isMetadataURL(id, s.cfg.AllowInsecure) {
@@ -376,14 +382,21 @@ func (s *Server) metadataClient(r *http.Request, id string) (client, error) {
 	req.Header.Set("Accept", "application/json")
 	res, err := s.fetch.Do(req)
 	if err != nil {
-		return client{}, fmt.Errorf("cannot fetch client metadata: %w", err)
+		return client{}, fmt.Errorf("%w: %w", errClientFetch, err)
 	}
 	defer res.Body.Close()
+	if res.StatusCode >= 500 || res.StatusCode == http.StatusTooManyRequests {
+		return client{}, fmt.Errorf("%w: HTTP %d", errClientFetch, res.StatusCode)
+	}
 	if res.StatusCode != http.StatusOK {
 		return client{}, fmt.Errorf("client metadata returned HTTP %d", res.StatusCode)
 	}
+	body, err := io.ReadAll(io.LimitReader(res.Body, 64*1024))
+	if err != nil {
+		return client{}, fmt.Errorf("%w: %w", errClientFetch, err)
+	}
 	var c client
-	if err := json.NewDecoder(io.LimitReader(res.Body, 64*1024)).Decode(&c); err != nil {
+	if err := json.Unmarshal(body, &c); err != nil {
 		return client{}, errors.New("client metadata is not JSON")
 	}
 	if c.ID != id {
@@ -396,9 +409,7 @@ func (s *Server) metadataClient(r *http.Request, id string) (client, error) {
 		u, _ := url.Parse(id)
 		c.Name = u.Host
 	}
-	if len(c.Name) > 100 {
-		c.Name = c.Name[:100]
-	}
+	c.Name = clip(c.Name)
 	s.mu.Lock()
 	s.gcLocked()
 	if len(s.cimd) >= maxCIMD {
@@ -810,7 +821,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		secret, _ = url.QueryUnescape(secret)
 	}
 	c, err := s.client(r, clientID)
-	if errors.Is(err, errClientLookup) {
+	if errors.Is(err, errClientLookup) || errors.Is(err, errClientFetch) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "server_error"})
 		return
 	}
@@ -997,14 +1008,15 @@ func revokeGrant(id string, now time.Time) pg.UpdateStatement {
 }
 
 // Revoke ends a grant: its access and refresh tokens stop working at once.
-func (s *Server) Revoke(id string) bool {
+func (s *Server) Revoke(id string) error {
 	res, err := revokeGrant(id, s.now()).Exec(s.db)
 	if err != nil {
-		s.log.Error("revoke grant", "err", err)
-		return false
+		return err
 	}
-	n, _ := res.RowsAffected()
-	return n == 1
+	if n, _ := res.RowsAffected(); n == 0 {
+		return &hub.Error{Code: "not_found", Message: "no active connection " + id}
+	}
+	return nil
 }
 
 // Keep used refresh hashes while a replay could revoke a live token family.

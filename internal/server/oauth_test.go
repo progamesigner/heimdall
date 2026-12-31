@@ -465,6 +465,12 @@ func TestOAuthDatabaseErrors(t *testing.T) {
 	h := start(t)
 	id := register(t, h, "https://app.example/cb")
 	form := url.Values{"grant_type": {"refresh_token"}, "client_id": {id}, "refresh_token": {"rrt_test"}}
+	if _, err := h.DB().Exec("ALTER TABLE oauth_grant RENAME COLUMN revoked_at TO offline"); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := h.owner("DELETE", "/api/connections/gr_x", nil); status != http.StatusInternalServerError {
+		t.Errorf("revoke: %d", status)
+	}
 	for _, table := range []string{"oauth_token", "oauth_client"} {
 		if _, err := h.DB().Exec("ALTER TABLE " + table + " RENAME TO " + table + "_offline"); err != nil {
 			t.Fatal(err)

@@ -213,10 +213,7 @@ func (a *API) Routes(mux *http.ServeMux) {
 		return 200, ok, a.OAuth.Deny(r.PathValue("id"))
 	})
 	route("DELETE /api/connections/{id}", func(r *http.Request) (int, any, error) {
-		if !a.OAuth.Revoke(r.PathValue("id")) {
-			return 0, nil, &hub.Error{Code: "not_found", Message: "no active connection " + r.PathValue("id")}
-		}
-		return 200, ok, nil
+		return 200, ok, a.OAuth.Revoke(r.PathValue("id"))
 	})
 }
 
